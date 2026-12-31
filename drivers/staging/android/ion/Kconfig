@@ -44,6 +44,16 @@ source "drivers/staging/android/ion/hisilicon/Kconfig"
 
 source "drivers/staging/android/ion/mtk/Kconfig"
 
+config ION_DMA_HEAPS
+	bool "DMA-BUF heaps interface on top of Ion"
+	depends on MTK_ION=y
+	default y
+	help
+	  Provides /dev/dma_heap/system, mtk_mm and mtk_mm-uncached, which
+	  Android 12 and newer use to allocate shared buffers. The memory
+	  comes from the MediaTek Ion multimedia heap. Newer Android systems
+	  no longer talk to /dev/ion, say Y here to run them.
+
 config ION_OF
 	bool "Devicetree support for Ion"
 	depends on ION && OF_ADDRESS

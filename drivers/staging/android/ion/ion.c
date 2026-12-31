@@ -1863,28 +1863,11 @@ static struct dma_buf_ops dma_buf_ops = {
 	.unmap = ion_dma_buf_kunmap,
 };
 
-static struct dma_buf *__ion_share_dma_buf(struct ion_client *client,
-					   struct ion_handle *handle,
-					   bool lock_client)
+/* Consumes the caller's reference to the buffer, also when it fails. */
+static struct dma_buf *ion_buffer_export(struct ion_buffer *buffer)
 {
 	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
-	struct ion_buffer *buffer;
 	struct dma_buf *dmabuf;
-	bool valid_handle;
-
-	if (lock_client)
-		mutex_lock(&client->lock);
-	valid_handle = ion_handle_validate(client, handle);
-	if (!valid_handle) {
-		WARN(1, "%s: invalid handle passed to share.\n", __func__);
-		if (lock_client)
-			mutex_unlock(&client->lock);
-		return ERR_PTR(-EINVAL);
-	}
-	buffer = handle->buffer;
-	ion_buffer_get(buffer);
-	if (lock_client)
-		mutex_unlock(&client->lock);
 
 	exp_info.ops = &dma_buf_ops;
 	exp_info.size = buffer->size;
@@ -1906,6 +1889,30 @@ static struct dma_buf *__ion_share_dma_buf(struct ion_client *client,
 	return dmabuf;
 }
 
+static struct dma_buf *__ion_share_dma_buf(struct ion_client *client,
+					   struct ion_handle *handle,
+					   bool lock_client)
+{
+	struct ion_buffer *buffer;
+	bool valid_handle;
+
+	if (lock_client)
+		mutex_lock(&client->lock);
+	valid_handle = ion_handle_validate(client, handle);
+	if (!valid_handle) {
+		WARN(1, "%s: invalid handle passed to share.\n", __func__);
+		if (lock_client)
+			mutex_unlock(&client->lock);
+		return ERR_PTR(-EINVAL);
+	}
+	buffer = handle->buffer;
+	ion_buffer_get(buffer);
+	if (lock_client)
+		mutex_unlock(&client->lock);
+
+	return ion_buffer_export(buffer);
+}
+
 struct dma_buf *ion_share_dma_buf(struct ion_client *client,
 				  struct ion_handle *handle)
 {
@@ -1913,6 +1920,43 @@ struct dma_buf *ion_share_dma_buf(struct ion_client *client,
 }
 
 EXPORT_SYMBOL(ion_share_dma_buf);
+
+#ifdef CONFIG_ION_DMA_HEAPS
+/*
+ * Allocate a buffer and return it as a dma-buf, without a client or a handle.
+ * The dma-buf holds the only reference to the buffer.
+ */
+struct dma_buf *ion_alloc_dma_buf(struct ion_device *dev, size_t len,
+				  unsigned int heap_id_mask,
+				  unsigned int flags)
+{
+	struct ion_buffer *buffer = ERR_PTR(-ENODEV);
+	struct ion_heap *heap;
+
+	len = PAGE_ALIGN(len);
+	if (!len)
+		return ERR_PTR(-EINVAL);
+
+	down_read(&dev->lock);
+	plist_for_each_entry(heap, &dev->heaps, node) {
+		if (!((1 << heap->id) & heap_id_mask))
+			continue;
+		buffer = ion_buffer_create(heap, dev, len, 0, flags);
+		if (!IS_ERR(buffer))
+			break;
+	}
+	up_read(&dev->lock);
+
+	if (IS_ERR(buffer)) {
+		IONMSG("%s failed %ld, heap_mask: 0x%x size:%zu.\n",
+		       __func__, PTR_ERR(buffer), heap_id_mask, len);
+		return ERR_CAST(buffer);
+	}
+	strlcpy(buffer->alloc_dbg, "dma_heap", sizeof(buffer->alloc_dbg));
+
+	return ion_buffer_export(buffer);
+}
+#endif
 
 static int __ion_share_dma_buf_fd(struct ion_client *client,
 				  struct ion_handle *handle, bool lock_client)

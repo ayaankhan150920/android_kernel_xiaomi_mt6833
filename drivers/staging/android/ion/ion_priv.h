@@ -538,6 +538,10 @@ extern struct device *g_iommu_device;
 
 extern atomic64_t page_sz_cnt;
 
+struct dma_buf *ion_alloc_dma_buf(struct ion_device *dev, size_t len,
+				  unsigned int heap_id_mask,
+				  unsigned int flags);
+
 int ion_share_dma_buf_fd_nolock(struct ion_client *client,
 				struct ion_handle *handle);
 
