@@ -5912,6 +5912,8 @@ void cgroup_post_fork(struct task_struct *child)
 			WARN_ON_ONCE(child->frozen);
 			cgrp = cset->dfl_cgrp;
 			child->jobctl |= JOBCTL_TRAP_FREEZE;
+			/* no calculate_sigpending() in schedule_tail() here */
+			set_tsk_thread_flag(child, TIF_SIGPENDING);
 			spin_unlock(&child->sighand->siglock);
 
 			/*
