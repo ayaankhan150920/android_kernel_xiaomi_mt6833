@@ -1,26 +1,39 @@
 name: ROM repack
 on: push
 permissions: { contents: read }
+env: { OUT: Lunaris-AOSP-3.15-everpal-20270101-v18.1-signed.zip, SRC: DL5aBErV, MD5: fc6d8b1437476627f50ec2ffabbc8a49 }
 jobs:
-  probe:
+  repack:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          sudo apt-get update -q; sudo apt-get install -y -q --no-install-recommends protobuf-compiler python3-protobuf e2fsprogs erofs-utils openssl
-          protoc --python_out=. update_metadata.proto; df -h . | tail -1
+      - name: Get the ROM
+        run: |
+          sudo apt-get update -q; sudo apt-get install -y -q --no-install-recommends protobuf-compiler python3-protobuf e2fsprogs openssl > /dev/null
+          protoc --python_out=. update_metadata.proto; chmod +x bin/*
+          curl -sf "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/test/data/testkey_rsa2048.pem?format=TEXT" | base64 -d > avbkey.pem; head -1 avbkey.pem
           pip install -q --break-system-packages playwright && python3 -m playwright install --with-deps chromium > pw.log 2>&1 || tail pw.log
-          python3 get.py DL5aBErV; ls -l rom.zip; echo 'fc6d8b1437476627f50ec2ffabbc8a49  rom.zip' | md5sum -c
-      - run: |
-          python3 probe.py
-          export LD_LIBRARY_PATH=$PWD/lib64; chmod +x bin/*
-          bin/avbtool info_image --image system.img | head -40; bin/avbtool info_image --image vbmeta_system.img; bin/fec --help 2>&1 | head -5
-          tail -c 22 rom.zip | xxd; openssl asn1parse -inform DER -in <(python3 -c "
-          import sys;c=open('comment.bin','rb').read();i=c.find(b'\x30\x82');sys.stdout.buffer.write(c[i:-6])") | head -80
-          mkdir o; cp vbmeta_system.img comment.bin o/; sha256sum system.img > o/sha
-      - if: always()
-        run: mkdir -p o; cp page.png o/ || true
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with: { name: probe, path: o }
+          python3 get.py $SRC | tail -3; echo "$MD5  rom.zip" | md5sum -c
+          python3 probe.py > probe.log
+      - name: Edit
+        run: |
+          export LD_LIBRARY_PATH=$PWD/lib64
+          nohup sh -c 'python3 -u patch.py "$OUT" > patch.log 2>&1; echo $? > rc' > /dev/null 2>&1 &
+          until [ -e ready1 ] || [ -e rc ]; do sleep 1; done; cat patch.log; [ -e ready1 ] && [ ! -e rc ]
+      - uses: actions/upload-artifact@v4
+        with: { name: req1, path: req1.json }
+      - run: until [ -e ready2 ] || [ -e rc ]; do sleep 1; done; cat patch.log; [ -e ready2 ] && [ ! -e rc ]
+      - uses: actions/upload-artifact@v4
+        with: { name: req2, path: req2.json }
+      - run: until [ -e rc ]; do sleep 1; done; tail -n 8 patch.log; [ "$(cat rc)" = 0 ]
+      - name: Check the result
+        run: |
+          python3 verify.py "$OUT"
+          LD_LIBRARY_PATH=$PWD/lib64 bin/avbtool verify_image --image all/vbmeta.img --key avbkey.pem --follow_chain_partitions
+          /sbin/debugfs -R 'cat /system/build.prop' all/system.img 2>/dev/null | grep -n "maintainer\|build.date.utc"
+          /sbin/debugfs -R 'cat /system/build.prop' system.img 2>/dev/null > a; /sbin/debugfs -R 'cat /system/build.prop' all/system.img 2>/dev/null > b; diff a b || true
+          cmp -l system.img all/system.img | wc -l; unzip -p "$OUT" META-INF/com/android/metadata payload_properties.txt
+      - name: Upload
+        run: |
+          md5sum "$OUT"; ls -l "$OUT"; curl -sS --retry 3 -F "file=@$OUT" https://upload.gofile.io/uploadfile; echo
