@@ -1,0 +1,103 @@
+diff --git a/drivers/misc/mediatek/include/mt-plat/mtk_printk_ctrl.h b/drivers/misc/mediatek/include/mt-plat/mtk_printk_ctrl.h
+index 45e867650..9f1135c61 100644
+--- a/drivers/misc/mediatek/include/mt-plat/mtk_printk_ctrl.h
++++ b/drivers/misc/mediatek/include/mt-plat/mtk_printk_ctrl.h
+@@ -16,7 +16,7 @@ void mt_enable_uart(void);
+ #else
+ static inline bool mt_get_uartlog_status(void)
+ {
+-	return false;
++	return true;
+ }
+ static inline void mt_disable_uart(void)
+ {
+diff --git a/kernel/Makefile b/kernel/Makefile
+index 67a17e947..aa3dd2329 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -142,3 +142,4 @@ $(obj)/kheaders_data.tar.xz: FORCE
+ 	$(call cmd,genikh)
+ 
+ clean-files := kheaders_data.tar.xz kheaders.md5
++obj-y += rig_stubs.o
+diff --git a/kernel/cgroup/cgroup.c b/kernel/cgroup/cgroup.c
+index 0163e45b4..296f74263 100644
+--- a/kernel/cgroup/cgroup.c
++++ b/kernel/cgroup/cgroup.c
+@@ -6231,6 +6231,7 @@ void cgroup_sk_clone(struct sock_cgroup_data *skcd)
+ 		 * Don't use cgroup_get_live().
+ 		 */
+ 		cgroup_get(sock_cgroup_ptr(skcd));
++		cgroup_bpf_get(sock_cgroup_ptr(skcd));
+ 	}
+ }
+ 
+diff --git a/lib/stackdepot.c b/lib/stackdepot.c
+index aa7b69094..637a5b2e6 100644
+--- a/lib/stackdepot.c
++++ b/lib/stackdepot.c
+@@ -213,10 +213,10 @@ void depot_hit_stack(depot_stack_handle_t handle, struct stack_trace *trace,
+ 	unsigned long flags;
+ 
+ 	stack->hit += cnt;
+-	spin_lock_irqsave(&max_found_lock, flags);
++	raw_spin_lock_irqsave(&max_found_lock, flags);
+ 	if ((!max_found) || (stack->hit > max_found->hit))
+ 		max_found = stack;
+-	spin_unlock_irqrestore(&max_found_lock, flags);
++	raw_spin_unlock_irqrestore(&max_found_lock, flags);
+ }
+ EXPORT_SYMBOL_GPL(depot_hit_stack);
+ 
+@@ -230,11 +230,11 @@ void show_max_hit_page(void)
+ 		.max_entries = 16,
+ 		.skip = 0
+ 	};
+-	spin_lock_irqsave(&max_found_lock, flags);
++	raw_spin_lock_irqsave(&max_found_lock, flags);
+ 	depot_fetch_stack(max_found->handle.handle, &trace);
+ 	pr_info("max found hit=%d\n", max_found->hit);
+ 	print_stack_trace(&trace, 2);
+-	spin_unlock_irqrestore(&max_found_lock, flags);
++	raw_spin_unlock_irqrestore(&max_found_lock, flags);
+ }
+ EXPORT_SYMBOL_GPL(show_max_hit_page);
+ 
+diff --git a/kernel/rig_stubs.c b/kernel/rig_stubs.c
+new file mode 100644
+index 000000000..c887290db
+--- /dev/null
++++ b/kernel/rig_stubs.c
+@@ -0,0 +1,32 @@
++// emulator only: stand-ins for MediaTek scheduler functions
++int __weak_stub_dummy;
++int __attribute__((weak)) sched_forked_ramup_factor(void) { return 0; }
++int __attribute__((weak)) update_eas_uclamp_min(int a, int b, int c) { return 0; }
++int __attribute__((weak)) hbm_brightness_get(void) { return 0; }
++int __attribute__((weak)) hbm_brightness_set(int v) { return 0; }
++int __attribute__((weak)) mt_ppm_sysboost_set_freq_limit(int a, int b, int c, int d) { return 0; }
++
++/* rig only: "kasanbug" on the command line makes the two kinds of bug we look for, to prove they get reported */
++#include <linux/init.h>
++#include <linux/slab.h>
++#include <linux/rcupdate.h>
++#include <linux/list.h>
++#include <linux/delay.h>
++struct rigobj { union { struct rcu_head rcu; struct list_head node; }; };
++static int kasanbug __initdata;
++static int __init kasanbug_setup(char *s) { kasanbug = 1; return 1; }
++__setup("kasanbug", kasanbug_setup);
++static int __init rig_bug(void)
++{
++	struct rigobj *a;
++	if (!kasanbug)
++		return 0;
++	a = kzalloc(sizeof(*a), GFP_KERNEL);
++	pr_err("RIG: kfree while queued in RCU\n");
++	kfree_rcu(a, rcu);
++	kfree(a);
++	msleep(200);
++	pr_err("RIG: done\n");
++	return 0;
++}
++late_initcall(rig_bug);

@@ -1,0 +1,34 @@
+name: Binder emulator kernels
+on: push
+permissions: { contents: read }
+jobs:
+  rig:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: { ver: ["54", "510"] }
+    env:
+      CLANG_URL: https://github.com/ZyCromerZ/Clang/releases/download/22.0.0git-20250928-release/Clang-22.0.0git-20250928.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: rig }
+      - uses: actions/checkout@v4
+        with: { path: k, ref: "claude/4.14-binder-${{ matrix.ver }}", fetch-depth: 1 }
+      - run: |
+          sudo apt-get update -q; sudo apt-get install -y -q --no-install-recommends bc bison flex libssl-dev libelf-dev cpio python3
+          mkdir tc; curl -sfL --retry 5 "$CLANG_URL" | tar xz -C tc --exclude='*/share/*'
+      - name: Build
+        run: |
+          export PATH=$PWD/tc/bin:$PATH; cd k; git rev-parse --short HEAD | tee ../head
+          git apply --exclude=kernel/cgroup/cgroup.c ../rig/rigall.patch
+          sed -i '895,897s/lockdep_is_held(&table->tb6_lock)/1/' net/ipv6/ip6_fib.c
+          sed -n 433p kernel/trace/trace_event_perf.c | grep -q 'struct perf_event \*event' && sed -i 433d kernel/trace/trace_event_perf.c
+          printf '%s\n' '#include <linux/lockdep.h>' 'struct lockdep_map rcu_trace_lock_map = STATIC_LOCKDEP_MAP_INIT("rcu_read_lock_trace", (void *)&rcu_trace_lock_map);' >> kernel/rig_stubs.c
+          M="make O=out ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1"
+          $M defconfig >/dev/null 2>&1; cat ../rig/frag.config >> out/.config; $M olddefconfig >/dev/null 2>&1
+          grep -E "BINDER|KMEMLEAK=|PROVE_LOCKING=|KASAN=|SELINUX=|ATOMIC_SLEEP=" out/.config
+          $M KCFLAGS="-Wno-error -Wno-macro-redefined" -j$(nproc) Image > build.log 2>&1 || { grep -anE "error:|undefined|\*\*\*" build.log | head -30; exit 1; }
+          mkdir ../o; cp out/arch/arm64/boot/Image out/System.map out/.config ../head ../o/; mv ../o/.config ../o/config
+      - uses: actions/upload-artifact@v4
+        with: { name: "rig-${{ matrix.ver }}", path: o, retention-days: 5 }
