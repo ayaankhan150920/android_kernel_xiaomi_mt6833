@@ -1255,6 +1255,7 @@ static ssize_t double_tap_store(struct kobject *kobj,
 	if (rc)
 		return -EINVAL;
 
+	pr_info("[NVT-ts] double_tap %d -> %d by %s (awake=%d)\n", ts->gesture_enabled, !!val, current->comm, bTouchIsAwake);
 	ts->gesture_enabled = !!val;
 	return count;
 }
@@ -1663,6 +1664,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 #if WAKEUP_GESTURE
 	if (likely(bTouchIsAwake == 0)&&(ts->gesture_enabled) ){
 		input_id = (uint8_t)(point_data[1] >> 3);
+		pr_info("[NVT-ts] gesture packet id=%u (raw %02x %02x %02x)\n", input_id, point_data[1], point_data[2], point_data[3]);
 		nvt_ts_wakeup_gesture_report(input_id, point_data);
 		mutex_unlock(&ts->lock);
 		return IRQ_HANDLED;
@@ -2618,6 +2620,8 @@ Description:
 return:
 	Executive outcomes. 0---succeed.
 *******************************************************/
+static bool nvt_irq_wake_on;	/* enable_irq_wake() done by suspend, undone by resume */
+
 static int32_t nvt_ts_suspend(struct device *dev)
 {
 	uint8_t buf[4] = {0};
@@ -2652,12 +2656,23 @@ static int32_t nvt_ts_suspend(struct device *dev)
 #if WAKEUP_GESTURE
 	if(ts->gesture_enabled){
 	//---write command to enter "wakeup gesture mode"---
+		int try, wr = -1;
+
 		buf[0] = EVENT_MAP_HOST_CMD;
 		buf[1] = 0x13;
-		CTP_SPI_WRITE(ts->client, buf, 2);
-		enable_irq_wake(ts->client->irq);
-		NVT_LOG("Enabled touch wakeup gesture\n");
+		/* a failed write leaves the chip in normal mode: no wake gesture until the next screen off */
+		for (try = 0; try < 3 && wr < 0; try++) {
+			wr = CTP_SPI_WRITE(ts->client, buf, 2);
+			if (wr < 0)
+				usleep_range(5000, 6000);
+		}
+		if (!nvt_irq_wake_on) {
+			enable_irq_wake(ts->client->irq);
+			nvt_irq_wake_on = true;
+		}
+		pr_info("[NVT-ts] suspend: wake gesture mode, write=%d after %d tries, irq_enabled=%d\n", wr, try, ts->irq_enabled);
 	}else{
+		pr_info("[NVT-ts] suspend: deep sleep (double_tap is 0)\n");
 		buf[0] = EVENT_MAP_HOST_CMD;
 		buf[1] = 0x11;
 		CTP_SPI_WRITE(ts->client, buf, 2);
@@ -2715,6 +2730,11 @@ static int32_t nvt_ts_resume(struct device *dev)
 	mutex_lock(&ts->lock);
 
 	NVT_LOG("start\n");
+	pr_info("[NVT-ts] resume (gesture_enabled=%d)\n", ts->gesture_enabled);
+	if (nvt_irq_wake_on) {
+		disable_irq_wake(ts->client->irq);
+		nvt_irq_wake_on = false;
+	}
 	reinit_completion(&ts->drm_tp_lcd);
 
 	// please make sure display reset(RESX) sequence and mipi dsi cmds sent before this
