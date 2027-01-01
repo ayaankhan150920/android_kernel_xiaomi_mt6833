@@ -10,7 +10,8 @@ jobs:
       - run: |
           sudo apt-get update -q; sudo apt-get install -y -q --no-install-recommends protobuf-compiler python3-protobuf e2fsprogs erofs-utils openssl
           protoc --python_out=. update_metadata.proto; df -h . | tail -1
-          bash get.sh DL5aBErV
+          pip install -q --break-system-packages playwright && python3 -m playwright install --with-deps chromium > pw.log 2>&1 || tail pw.log
+          python3 get.py DL5aBErV; ls -l rom.zip; echo 'fc6d8b1437476627f50ec2ffabbc8a49  rom.zip' | md5sum -c
       - run: |
           python3 probe.py
           export LD_LIBRARY_PATH=$PWD/lib64; chmod +x bin/*
@@ -18,5 +19,8 @@ jobs:
           tail -c 22 rom.zip | xxd; openssl asn1parse -inform DER -in <(python3 -c "
           import sys;c=open('comment.bin','rb').read();i=c.find(b'\x30\x82');sys.stdout.buffer.write(c[i:-6])") | head -80
           mkdir o; cp vbmeta_system.img comment.bin o/; sha256sum system.img > o/sha
-      - uses: actions/upload-artifact@v4
+      - if: always()
+        run: mkdir -p o; cp page.png o/ || true
+      - if: always()
+        uses: actions/upload-artifact@v4
         with: { name: probe, path: o }
