@@ -1073,6 +1073,55 @@ static void nvt_flash_proc_deinit(void)
 /* function page definition */
 #define FUNCPAGE_GESTURE         1
 
+/*
+ * ColorOS screen-off gestures.
+ *
+ * ColorOS does not look at the key that a gesture sends. It wants KEY_F4 and then reads the kind of gesture (and the
+ * points) as text from the touch node, in this form:  type,x:y,x:y,x:y,x:y,x:y,x:y,clockwise
+ * Types as ColorOS names them: 1 double tap, 3 V, 6 circle, 8 slide right, 9 slide left, 10 slide down, 11 slide up,
+ * 12 M, 13 W. The Novatek panel gives no points, so all six are the middle of the screen.
+ * The double tap keeps sending KEY_POWER (the odm key layout turns that into a wake key): that is the path that
+ * already works and it wakes the screen without ColorOS having to be up to the job.
+ * Kill switch, no reflash needed:  echo 0 > /sys/module/nt36xxx/parameters/oplus_gestures
+ * (0 = every gesture sends KEY_POWER again, as before).
+ */
+#define NVT_OPLUS_GESTURE_KEY	KEY_F4
+
+static bool oplus_gestures = true;
+module_param(oplus_gestures, bool, 0644);
+MODULE_PARM_DESC(oplus_gestures, "Report screen-off gestures the ColorOS way (KEY_F4 + gesture_info)");
+
+static DEFINE_SPINLOCK(gesture_info_lock);
+static char gesture_info[96] = "0,0:0,0:0,0:0,0:0,0:0,0:0,0:0,1\n";
+
+static int nvt_gesture_oplus_type(uint8_t gesture_id)
+{
+	switch (gesture_id) {
+	case GESTURE_DOUBLE_CLICK:	return 1;
+	case GESTURE_WORD_V:		return 3;
+	case GESTURE_WORD_O:		return 6;
+	case GESTURE_SLIDE_RIGHT:	return 8;
+	case GESTURE_SLIDE_LEFT:	return 9;
+	case GESTURE_SLIDE_DOWN:	return 10;
+	case GESTURE_SLIDE_UP:		return 11;
+	case GESTURE_WORD_M:		return 12;
+	case GESTURE_WORD_W:		return 13;
+	default:			return 0;	/* C, Z, e, S: ColorOS has no gesture for them */
+	}
+}
+
+static void nvt_gesture_info_set(int type)
+{
+	int x = ts->abs_x_max / 2, y = ts->abs_y_max / 2;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gesture_info_lock, flags);
+	snprintf(gesture_info, sizeof(gesture_info),
+		 "%d,%d:%d,%d:%d,%d:%d,%d:%d,%d:%d,%d:%d,%d\n",
+		 type, x, y, x, y, x, y, x, y, x, y, x, y, 1);
+	spin_unlock_irqrestore(&gesture_info_lock, flags);
+}
+
 /*******************************************************
 Description:
 	Novatek touchscreen wake up gesture key report function.
@@ -1153,6 +1202,20 @@ void nvt_ts_wakeup_gesture_report(uint8_t gesture_id, uint8_t *data)
 			break;
 	}
 
+	if (oplus_gestures && gesture_id != GESTURE_DOUBLE_CLICK) {
+		int type = nvt_gesture_oplus_type(gesture_id);
+
+		if (type) {
+			/* the text must be in place before ColorOS sees the key */
+			nvt_gesture_info_set(type);
+			keycode = NVT_OPLUS_GESTURE_KEY;
+		} else {
+			keycode = 0;
+		}
+	} else if (oplus_gestures) {
+		nvt_gesture_info_set(1);
+	}
+
 	if (keycode > 0) {
 		input_report_key(ts->input_dev, keycode, 1);
 		input_sync(ts->input_dev);
@@ -1162,6 +1225,20 @@ void nvt_ts_wakeup_gesture_report(uint8_t gesture_id, uint8_t *data)
 }
 
 #ifdef CONFIG_TOUCHSCREEN_COMMON
+static ssize_t gesture_info_show(struct kobject *kobj,
+								 struct kobj_attribute *attr, char *buf)
+{
+	unsigned long flags;
+	ssize_t n;
+
+	spin_lock_irqsave(&gesture_info_lock, flags);
+	n = scnprintf(buf, PAGE_SIZE, "%s", gesture_info);
+	spin_unlock_irqrestore(&gesture_info_lock, flags);
+	return n;
+}
+
+static struct kobj_attribute gesture_info_attr = __ATTR_RO(gesture_info);
+
 static ssize_t double_tap_show(struct kobject *kobj,
 							   struct kobj_attribute *attr, char *buf)
 {
@@ -2084,11 +2161,18 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	for (retry = 0; retry < ARRAY_SIZE(gesture_key_array); retry++) {
 		input_set_capability(ts->input_dev, EV_KEY, gesture_key_array[retry]);
 	}
+	/* ColorOS screen-off gestures: KEY_F4, the gesture itself is read from gesture_info */
+	input_set_capability(ts->input_dev, EV_KEY, NVT_OPLUS_GESTURE_KEY);
 
 #ifdef CONFIG_TOUCHSCREEN_COMMON
 	ret = tp_common_set_double_tap_ops(&double_tap_ops);
 	if (ret < 0) {
 		NVT_ERR("%s: Failed to create double_tap node err=%d\n",
+				__func__, ret);
+	}
+	ret = sysfs_create_file(touchpanel_kobj, &gesture_info_attr.attr);
+	if (ret < 0) {
+		NVT_ERR("%s: Failed to create gesture_info node err=%d\n",
 				__func__, ret);
 	}
 #endif
