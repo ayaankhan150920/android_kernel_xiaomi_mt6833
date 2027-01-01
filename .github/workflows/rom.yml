@@ -1,0 +1,22 @@
+name: ROM repack
+on: push
+permissions: { contents: read }
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update -q; sudo apt-get install -y -q --no-install-recommends protobuf-compiler python3-protobuf e2fsprogs erofs-utils openssl
+          protoc --python_out=. update_metadata.proto; df -h . | tail -1
+          bash get.sh DL5aBErV
+      - run: |
+          python3 probe.py
+          export LD_LIBRARY_PATH=$PWD/lib64; chmod +x bin/*
+          bin/avbtool info_image --image system.img | head -40; bin/avbtool info_image --image vbmeta_system.img; bin/fec --help 2>&1 | head -5
+          tail -c 22 rom.zip | xxd; openssl asn1parse -inform DER -in <(python3 -c "
+          import sys;c=open('comment.bin','rb').read();i=c.find(b'\x30\x82');sys.stdout.buffer.write(c[i:-6])") | head -80
+          mkdir o; cp vbmeta_system.img comment.bin o/; sha256sum system.img > o/sha
+      - uses: actions/upload-artifact@v4
+        with: { name: probe, path: o }
