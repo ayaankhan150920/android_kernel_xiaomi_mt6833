@@ -201,6 +201,10 @@ const struct mtk_chip_config spi_ctrdata = {
 #endif
 
 uint8_t bTouchIsAwake = 0;
+#if WAKEUP_GESTURE
+/* The touch interrupt is a wake source for good (see probe), so a tap wakes the phone while the panel is on but the screen is dark (AOD) */
+static bool nvt_irq_wake_on;
+#endif
 
 #if NVT_TOUCH_VDD_TP_RECOVERY
 void nvt_bootloader_reset_locked(void)
@@ -1621,6 +1625,15 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 #if WAKEUP_GESTURE
 	if (likely(bTouchIsAwake == 0)) {
 		pm_wakeup_event(&ts->input_dev->dev, 5000);
+	} else {
+		/* normal mode: a tap that woke the phone from s2idle (AOD) needs about a second to see the second tap.
+		 * Not on every frame (120 Hz while a finger is down): at most every 200 ms. */
+		static unsigned long last_wake;
+
+		if (time_after(jiffies, last_wake + msecs_to_jiffies(200))) {
+			last_wake = jiffies;
+			pm_wakeup_event(&ts->input_dev->dev, 1000);
+		}
 	}
 #endif
 
@@ -2256,6 +2269,13 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 
 #if WAKEUP_GESTURE
 	device_init_wakeup(&ts->input_dev->dev, 1);
+	/*
+	 * Between "screen off" and the panel really powering down (AOD, the 1.5 s hold of the display shim) the chip is
+	 * in normal mode and the phone may already be in s2idle. If the touch interrupt is not a wake source then, a
+	 * double tap in that time is never seen. Armed once, never undone.
+	 */
+	if (client->irq && !nvt_irq_wake_on && enable_irq_wake(client->irq) == 0)
+		nvt_irq_wake_on = true;
 #endif
 
 #if defined(CONFIG_FB)
@@ -2620,8 +2640,6 @@ Description:
 return:
 	Executive outcomes. 0---succeed.
 *******************************************************/
-static bool nvt_irq_wake_on;	/* enable_irq_wake() done by suspend, undone by resume */
-
 static int32_t nvt_ts_suspend(struct device *dev)
 {
 	uint8_t buf[4] = {0};
@@ -2666,10 +2684,8 @@ static int32_t nvt_ts_suspend(struct device *dev)
 			if (wr < 0)
 				usleep_range(5000, 6000);
 		}
-		if (!nvt_irq_wake_on) {
-			enable_irq_wake(ts->client->irq);
+		if (!nvt_irq_wake_on && enable_irq_wake(ts->client->irq) == 0)
 			nvt_irq_wake_on = true;
-		}
 		pr_info("[NVT-ts] suspend: wake gesture mode, write=%d after %d tries, irq_enabled=%d\n", wr, try, ts->irq_enabled);
 	}else{
 		pr_info("[NVT-ts] suspend: deep sleep (double_tap is 0)\n");
@@ -2731,10 +2747,6 @@ static int32_t nvt_ts_resume(struct device *dev)
 
 	NVT_LOG("start\n");
 	pr_info("[NVT-ts] resume (gesture_enabled=%d)\n", ts->gesture_enabled);
-	if (nvt_irq_wake_on) {
-		disable_irq_wake(ts->client->irq);
-		nvt_irq_wake_on = false;
-	}
 	reinit_completion(&ts->drm_tp_lcd);
 
 	// please make sure display reset(RESX) sequence and mipi dsi cmds sent before this
