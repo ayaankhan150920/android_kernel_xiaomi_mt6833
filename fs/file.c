@@ -689,6 +689,28 @@ int __close_fd(struct files_struct *files, unsigned fd)
 	return filp_close(file, files);
 }
 
+/*
+ * variant of __close_fd that gets a ref on the file for later fput.
+ * The caller must ensure that filp_close() called on the file, and then
+ * an fput().
+ */
+int __close_fd_get_file(unsigned int fd, struct file **res)
+{
+	struct files_struct *files = current->files;
+	struct file *file;
+
+	file = pick_file(files, fd);
+	if (IS_ERR(file)) {
+		*res = NULL;
+		return -ENOENT;
+	}
+
+	get_file(file);
+	*res = file;
+
+	return filp_close(file, files);
+}
+
 /**
  * last_fd - return last valid index into fd table
  * @cur_fds: files struct
