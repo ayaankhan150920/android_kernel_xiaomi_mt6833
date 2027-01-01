@@ -60,6 +60,20 @@ config SECURITY_SELINUX_DEVELOP
 	  permissive mode (if permitted by the policy) via
 	  /sys/fs/selinux/enforce.
 
+config SECURITY_SELINUX_FORCE_PERMISSIVE
+	bool "Always run SELinux in permissive mode (ignore setenforce)"
+	depends on SECURITY_SELINUX_DEVELOP
+	default n
+	help
+	  The kernel starts in permissive mode whatever "enforcing=" says and
+	  silently accepts, but ignores, every write of "1" to
+	  /sys/fs/selinux/enforce, so an init that calls security_setenforce(1)
+	  still boots and the state stays permissive. Denials are still logged.
+	  This removes a security boundary; only for development or for ROM
+	  ports whose vendor policy is not complete yet.
+
+	  If you are unsure how to answer this question, answer N.
+
 config SECURITY_SELINUX_AVC_STATS
 	bool "NSA SELinux AVC Statistics"
 	depends on SECURITY_SELINUX

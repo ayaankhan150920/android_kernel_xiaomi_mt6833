@@ -6973,7 +6973,9 @@ static __init int selinux_init(void)
 	pr_info("SELinux:  Initializing.\n");
 
 	memset(&selinux_state, 0, sizeof(selinux_state));
-	enforcing_set(&selinux_state, selinux_enforcing_boot);
+	enforcing_set(&selinux_state,
+		      IS_ENABLED(CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE) ?
+		      0 : selinux_enforcing_boot);
 	selinux_state.checkreqprot = selinux_checkreqprot_boot;
 	selinux_ss_init(&selinux_state.ss);
 	selinux_avc_init(&selinux_state.avc);
@@ -6999,7 +7001,8 @@ static __init int selinux_init(void)
 	if (avc_add_callback(selinux_lsm_notifier_avc_callback, AVC_CALLBACK_RESET))
 		panic("SELinux: Unable to register AVC LSM notifier callback\n");
 
-	if (selinux_enforcing_boot)
+	if (selinux_enforcing_boot &&
+	    !IS_ENABLED(CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE))
 		pr_debug("SELinux:  Starting in enforcing mode\n");
 	else
 		pr_debug("SELinux:  Starting in permissive mode\n");
