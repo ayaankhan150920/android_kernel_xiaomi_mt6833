@@ -733,6 +733,13 @@ struct AIS_SPECIFIC_BSS_INFO {
 	struct TIMER rSaQueryTimer;
 	u_int8_t fgBipKeyInstalled;
 #endif
+	/* Deauth and disassoc frames from our AP that nothing has acted on,
+	 * see saaCheckIgnoredKickOut()
+	 */
+	uint32_t u4KickCount;
+	uint32_t u4KickFirstTime;
+	uint32_t u4KickLastTime;
+	uint8_t aucKickBssid[MAC_ADDR_LEN];
 	uint8_t ucKeyAlgorithmId;
 
 	/* Support AP Selection */

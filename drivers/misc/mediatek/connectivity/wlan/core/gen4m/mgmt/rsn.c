@@ -2833,6 +2833,15 @@ void rsnStartSaQuery(IN struct ADAPTER *prAdapter,
 
 	prBssSpecInfo = aisGetAisSpecBssInfo(prAdapter, ucBssIdx);
 
+	/* A query whose next timer was never armed, e.g. no memory for its
+	 * frame, would never time out and would block every later one
+	 */
+	if (prBssSpecInfo->u4SaQueryCount &&
+	    !timerPendingTimer(&prBssSpecInfo->rSaQueryTimer)) {
+		DBGLOG(RSN, ERROR, "SA Query had no timer, starting again\n");
+		rsnStopSaQuery(prAdapter, ucBssIdx);
+	}
+
 	if (prBssSpecInfo->u4SaQueryCount == 0)
 		rsnStartSaQueryTimer(prAdapter, (unsigned long) ucBssIdx);
 }
@@ -3050,6 +3059,9 @@ void rsnSaQueryAction(IN struct ADAPTER *prAdapter, IN struct SW_RFB *prSwRfb)
 	}
 
 	DBGLOG(RSN, INFO, "Reply to pending SA Query received\n");
+
+	/* The AP still knows us, so the frames were not from it */
+	prBssSpecInfo->u4KickCount = 0;
 
 	rsnStopSaQuery(prAdapter, ucBssIndex);
 }

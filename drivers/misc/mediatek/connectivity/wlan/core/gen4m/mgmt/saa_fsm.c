@@ -1212,6 +1212,146 @@ uint32_t saaFsmRunEventRxAssoc(IN struct ADAPTER *prAdapter,
 
 }				/* end of saaFsmRunEventRxAssoc() */
 
+/* The driver can be connected and still drop every deauth or disassoc from its
+ * AP without doing anything. The link is then dead, but nobody is told.
+ */
+#define SAA_KICK_MIN_FRAMES	10
+#define SAA_KICK_MIN_SEC	3
+#define SAA_KICK_MAX_GAP_SEC	2
+
+/* A roam that was given up can leave the target on the other AP. Point it back
+ * at the AP we are on before acting on that AP's frames.
+ */
+static void saaRetargetCurrentAp(IN struct ADAPTER *prAdapter,
+				 IN uint8_t ucBssIndex)
+{
+	struct BSS_INFO *prAisBssInfo;
+	struct AIS_FSM_INFO *prAisFsmInfo;
+	struct BSS_DESC *prBssDesc;
+	struct PARAM_SSID rSsid;
+
+	prAisBssInfo = aisGetAisBssInfo(prAdapter, ucBssIndex);
+	prAisFsmInfo = aisGetAisFsmInfo(prAdapter, ucBssIndex);
+
+	COPY_SSID(rSsid.aucSsid, rSsid.u4SsidLen,
+		  prAisBssInfo->aucSSID, prAisBssInfo->ucSSIDLen);
+	prBssDesc = scanSearchBssDescByBssidAndSsid(prAdapter,
+		prAisBssInfo->aucBSSID, TRUE, &rSsid);
+	if (!prBssDesc)
+		return;
+
+	prAisFsmInfo->prTargetBssDesc = prBssDesc;
+	prAisFsmInfo->prTargetStaRec = prAisBssInfo->prStaRecOfAP;
+}
+
+/* Count the frames by BSSID alone, so that no state of the station record, the
+ * roam target or an SA Query can hide them. A working link never gets this many:
+ * the first frame disconnects, or, with PMF, the AP answers the SA Query.
+ */
+static void saaCheckIgnoredKickOut(IN struct ADAPTER *prAdapter,
+				   IN uint8_t aucDestAddr[],
+				   IN uint8_t aucSrcAddr[],
+				   IN uint8_t aucBSSID[],
+				   IN uint16_t u2ReasonCode)
+{
+	struct BSS_INFO *prAisBssInfo;
+	struct AIS_FSM_INFO *prAisFsmInfo;
+	struct AIS_SPECIFIC_BSS_INFO *prSpec;
+	struct STA_RECORD *prStaRec;
+	struct MSG_AIS_ABORT *prAisAbortMsg;
+	uint32_t u4Now;
+	uint8_t i;
+
+	GET_CURRENT_SYSTIME(&u4Now);
+
+	for (i = 0; i < MAX_BSSID_NUM; i++) {
+		if (!IS_BSS_INDEX_AIS(prAdapter, i))
+			continue;
+
+		prAisBssInfo = aisGetAisBssInfo(prAdapter, i);
+		prAisFsmInfo = aisGetAisFsmInfo(prAdapter, i);
+		prSpec = aisGetAisSpecBssInfo(prAdapter, i);
+
+		if (!prAisBssInfo ||
+		    prAisBssInfo->eConnectionState != MEDIA_STATE_CONNECTED ||
+		    prAisBssInfo->eCurrentOPMode != OP_MODE_INFRASTRUCTURE)
+			continue;
+
+		if (UNEQUAL_MAC_ADDR(aucSrcAddr, prAisBssInfo->aucBSSID) ||
+		    UNEQUAL_MAC_ADDR(aucBSSID, prAisBssInfo->aucBSSID))
+			continue;
+
+		/* To us alone. With PMF a spoofed broadcast starts no SA Query,
+		 * so nothing would show that the AP still knows us.
+		 */
+		if (UNEQUAL_MAC_ADDR(aucDestAddr, prAisBssInfo->aucOwnMacAddr))
+			continue;
+
+		/* Leaving this AP already */
+		if (prAisFsmInfo->eCurrentState == AIS_STATE_REQ_CHANNEL_JOIN ||
+		    prAisFsmInfo->eCurrentState == AIS_STATE_JOIN ||
+		    prAisFsmInfo->eCurrentState == AIS_STATE_DISCONNECTING)
+			continue;
+
+		if (!prSpec->u4KickCount ||
+		    UNEQUAL_MAC_ADDR(prSpec->aucKickBssid, aucBSSID) ||
+		    CHECK_FOR_TIMEOUT(u4Now, prSpec->u4KickLastTime,
+				      SEC_TO_SYSTIME(SAA_KICK_MAX_GAP_SEC))) {
+			prSpec->u4KickCount = 0;
+			prSpec->u4KickFirstTime = u4Now;
+			COPY_MAC_ADDR(prSpec->aucKickBssid, aucBSSID);
+		}
+		prSpec->u4KickCount++;
+		prSpec->u4KickLastTime = u4Now;
+
+		if (prSpec->u4KickCount < SAA_KICK_MIN_FRAMES ||
+		    !CHECK_FOR_TIMEOUT(u4Now, prSpec->u4KickFirstTime,
+				       SEC_TO_SYSTIME(SAA_KICK_MIN_SEC)))
+			continue;
+
+		prAisAbortMsg = (struct MSG_AIS_ABORT *) cnmMemAlloc(prAdapter,
+			RAM_TYPE_MSG, sizeof(struct MSG_AIS_ABORT));
+		if (!prAisAbortMsg)
+			continue;
+
+		prStaRec = prAisBssInfo->prStaRecOfAP;
+
+		/* Says which check let the link hang */
+		DBGLOG(SAA, ERROR,
+		       "Deauth ignored %u times, reconnecting: reason %u state %d sta %d target %d PMF %d SAQ %u indicated %d\n",
+		       prSpec->u4KickCount, u2ReasonCode,
+		       prAisFsmInfo->eCurrentState,
+		       prStaRec ? prStaRec->ucStaState : -1,
+		       prAisFsmInfo->prTargetBssDesc ?
+				EQUAL_MAC_ADDR(
+				prAisFsmInfo->prTargetBssDesc->aucBSSID,
+				prAisBssInfo->aucBSSID) : -1,
+#if CFG_SUPPORT_802_11W
+		       prSpec->fgMgmtProtection, prSpec->u4SaQueryCount,
+#else
+		       0, 0,
+#endif
+		       kalGetMediaStateIndicated(prAdapter->prGlueInfo, i));
+
+		saaRetargetCurrentAp(prAdapter, i);
+
+		if (prStaRec && prStaRec->ucStaState == STA_STATE_3)
+			cnmStaRecChangeState(prAdapter, prStaRec, STA_STATE_1);
+
+		prAisBssInfo->u2DeauthReason = u2ReasonCode;
+		prAisAbortMsg->rMsgHdr.eMsgId = MID_SAA_AIS_FSM_ABORT;
+		prAisAbortMsg->ucReasonOfDisconnect =
+			DISCONNECT_REASON_CODE_DEAUTHENTICATED;
+		prAisAbortMsg->fgDelayIndication = TRUE;
+		prAisAbortMsg->ucBssIndex = i;
+		mboxSendMsg(prAdapter, MBOX_ID_0,
+			    (struct MSG_HDR *) prAisAbortMsg,
+			    MSG_SEND_METHOD_BUF);
+
+		prSpec->u4KickCount = 0;
+	}
+}
+
 /*----------------------------------------------------------------------------*/
 /*!
  * @brief This function will check the incoming Deauth Frame.
@@ -1238,6 +1378,10 @@ uint32_t saaFsmRunEventRxDeauth(IN struct ADAPTER *prAdapter,
 	       MAC2STR(prDeauthFrame->aucSrcAddr),
 	       MAC2STR(prDeauthFrame->aucBSSID), prDeauthFrame->u2ReasonCode);
 
+	saaCheckIgnoredKickOut(prAdapter, prDeauthFrame->aucDestAddr,
+		prDeauthFrame->aucSrcAddr, prDeauthFrame->aucBSSID,
+		prDeauthFrame->u2ReasonCode);
+
 	do {
 
 		/* We should have the corresponding Sta Record. */
@@ -1262,6 +1406,21 @@ uint32_t saaFsmRunEventRxDeauth(IN struct ADAPTER *prAdapter,
 			prAisBssInfo = aisGetAisBssInfo(prAdapter, ucBssIndex);
 			prAisFsmInfo = aisGetAisFsmInfo(prAdapter, ucBssIndex);
 			prBssDesc = prAisFsmInfo->prTargetBssDesc;
+
+			/* From the AP we are settled on, while the target
+			 * still names one we never moved to
+			 */
+			if (prBssDesc &&
+			    prAisFsmInfo->eCurrentState ==
+					AIS_STATE_NORMAL_TR &&
+			    prStaRec == prAisBssInfo->prStaRecOfAP &&
+			    EQUAL_MAC_ADDR(prAisBssInfo->aucBSSID,
+					   prDeauthFrame->aucSrcAddr) &&
+			    UNEQUAL_MAC_ADDR(prBssDesc->aucBSSID,
+					     prDeauthFrame->aucSrcAddr)) {
+				saaRetargetCurrentAp(prAdapter, ucBssIndex);
+				prBssDesc = prAisFsmInfo->prTargetBssDesc;
+			}
 
 			if (prBssDesc && UNEQUAL_MAC_ADDR(prBssDesc->aucBSSID,
 				prDeauthFrame->aucSrcAddr)) {
@@ -1479,6 +1638,10 @@ uint32_t saaFsmRunEventRxDisassoc(IN struct ADAPTER *prAdapter,
 	       MAC2STR(prDisassocFrame->aucDestAddr),
 	       prDisassocFrame->u2ReasonCode);
 
+	saaCheckIgnoredKickOut(prAdapter, prDisassocFrame->aucDestAddr,
+		prDisassocFrame->aucSrcAddr, prDisassocFrame->aucBSSID,
+		prDisassocFrame->u2ReasonCode);
+
 	do {
 
 		/* We should have the corresponding Sta Record. */
@@ -1503,6 +1666,21 @@ uint32_t saaFsmRunEventRxDisassoc(IN struct ADAPTER *prAdapter,
 			prAisBssInfo = aisGetAisBssInfo(prAdapter, ucBssIndex);
 			prAisFsmInfo = aisGetAisFsmInfo(prAdapter, ucBssIndex);
 			prBssDesc = prAisFsmInfo->prTargetBssDesc;
+
+			/* From the AP we are settled on, while the target
+			 * still names one we never moved to
+			 */
+			if (prBssDesc &&
+			    prAisFsmInfo->eCurrentState ==
+					AIS_STATE_NORMAL_TR &&
+			    prStaRec == prAisBssInfo->prStaRecOfAP &&
+			    EQUAL_MAC_ADDR(prAisBssInfo->aucBSSID,
+					   prDisassocFrame->aucSrcAddr) &&
+			    UNEQUAL_MAC_ADDR(prBssDesc->aucBSSID,
+					     prDisassocFrame->aucSrcAddr)) {
+				saaRetargetCurrentAp(prAdapter, ucBssIndex);
+				prBssDesc = prAisFsmInfo->prTargetBssDesc;
+			}
 
 			if (prBssDesc && UNEQUAL_MAC_ADDR(prBssDesc->aucBSSID,
 				prDisassocFrame->aucSrcAddr)) {
