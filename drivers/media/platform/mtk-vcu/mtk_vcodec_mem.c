@@ -28,11 +28,9 @@
 
 /*
  * vpud's working buffers can be up to 128MB. Getting them from the page
- * allocator is slow when little memory is free, so take the pages from ION and
- * map them for the VCU as before. The 32-bit vpud's library asked ION for
- * cached memory from the camera heap (ion_alloc_camera), so do the same. It
- * is only the source of the pages: user space still picks a cached or uncached
- * mapping by the mmap offset. Falls back to vb2-dma-contig if anything fails.
+ * allocator is slow when little memory is free, so take the pages from ION's
+ * multimedia heap, which keeps them pooled, and map them for the VCU as
+ * before. Falls back to vb2-dma-contig if anything fails.
  */
 struct vcu_buf {
 	struct device *dev;
@@ -94,8 +92,7 @@ static int vcu_buf_from_ion(struct vcu_buf *buf, unsigned long size,
 		return -ENODEV;
 
 	start = ktime_get();
-	buf->handle = ion_alloc(client, size, 0, ION_HEAP_CAMERA_MASK,
-				ION_FLAG_CACHED | ION_FLAG_CACHED_NEEDS_SYNC);
+	buf->handle = ion_alloc(client, size, 0, ION_HEAP_MULTIMEDIA_MASK, 0);
 	*pages_ms = ktime_ms_delta(ktime_get(), start);
 	if (IS_ERR_OR_NULL(buf->handle))
 		return -ENOMEM;
