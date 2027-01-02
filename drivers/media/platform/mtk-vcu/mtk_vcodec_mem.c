@@ -20,68 +20,45 @@
  */
 
 #ifdef CONFIG_MTK_ION
-#include <linux/compat.h>
 #include <linux/ktime.h>
-#include <linux/mm.h>
 #include <linux/moduleparam.h>
 #include <linux/scatterlist.h>
-#include <linux/vmalloc.h>
 #include "ion_priv.h"
 #include "mtk/mtk_ion.h"
 
 /*
- * vpud asks for its working buffers when a video starts. Getting the pages
- * then, from the page allocator or from ION, has taken half a second on this
- * phone, which shows as a stall at the start of a recording. So set memory
- * aside when a 64-bit vpud opens the device, at boot, and build the buffers
- * from that. What does not fit comes from ION's camera heap, cached, which is
- * where the 32-bit vpud's library took its memory (ion_alloc_camera).
- * vb2-dma-contig is the last resort.
+ * vpud's working buffers can be up to 128MB. Getting them from the page
+ * allocator is slow when little memory is free, so take the pages from ION and
+ * map them for the VCU as before. The 32-bit vpud's library asked ION for
+ * cached memory from the camera heap (ion_alloc_camera), so do the same. It
+ * is only the source of the pages: user space still picks a cached or uncached
+ * mapping by the mmap offset. Falls back to vb2-dma-contig if anything fails.
  */
 struct vcu_buf {
 	struct device *dev;
-	struct ion_handle *handle;	/* NULL if from the set aside memory */
+	struct ion_handle *handle;
 	struct sg_table sgt;
 	dma_addr_t iova;
 	void *vaddr;
 	void *dc_priv;	/* set when the buffer came from vb2-dma-contig */
+	unsigned long size;
+	struct list_head idle;
 };
 
-#define VCU_CHUNK_ORDER		4	/* 64KB */
-#define VCU_CHUNK_SIZE		(PAGE_SIZE << VCU_CHUNK_ORDER)
+/*
+ * Getting and mapping a buffer can take hundreds of ms once free memory is
+ * low, which stalls the start of a recording. Keep the last freed ones, mapped,
+ * and hand them out again.
+ */
+#define VCU_IDLE_MAX_ONE	(8UL << 20)
 
-static unsigned int reserve_mb = 48;
-module_param(reserve_mb, uint, 0444);
-MODULE_PARM_DESC(reserve_mb, "memory set aside for video buffers, MB");
+static unsigned int idle_buffer_mb = 24;
+module_param(idle_buffer_mb, uint, 0644);
+MODULE_PARM_DESC(idle_buffer_mb, "freed video buffers to keep for reuse, MB");
 
-static struct page **vcu_chunks;	/* stack of the free chunks */
-static unsigned int vcu_chunks_free, vcu_chunks_total, vcu_chunks_peak;
-static DEFINE_MUTEX(vcu_reserve_lock);
-
-static void vcu_reserve_fill(void)
-{
-	unsigned long want = ((unsigned long)reserve_mb << 20) / VCU_CHUNK_SIZE;
-	struct page *page;
-
-	/* The 32-bit vpud gets its buffers from ION itself */
-	if (!want || is_compat_task())
-		return;
-
-	mutex_lock(&vcu_reserve_lock);
-	if (!vcu_chunks)
-		vcu_chunks = kcalloc(want, sizeof(*vcu_chunks), GFP_KERNEL);
-	while (vcu_chunks && vcu_chunks_total < want) {
-		page = alloc_pages(GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN,
-				   VCU_CHUNK_ORDER);
-		if (!page)
-			break;
-		vcu_chunks[vcu_chunks_free++] = page;
-		vcu_chunks_total++;
-	}
-	pr_info_once("[VCU] %lu MB set aside for video buffers\n",
-		     (vcu_chunks_total * VCU_CHUNK_SIZE) >> 20);
-	mutex_unlock(&vcu_reserve_lock);
-}
+static LIST_HEAD(vcu_idle);	/* newest first */
+static unsigned long vcu_idle_bytes;
+static DEFINE_MUTEX(vcu_idle_lock);
 
 static struct ion_client *vcu_ion_client;
 static DEFINE_MUTEX(vcu_ion_lock);
@@ -102,127 +79,16 @@ static struct ion_client *vcu_ion_get_client(void)
 	return client;
 }
 
-/* The VCU is given one address and a length */
-static int vcu_buf_map(struct vcu_buf *buf, unsigned long size)
-{
-	struct scatterlist *sg;
-	unsigned long mapped = 0;
-	dma_addr_t next;
-	int i, nents;
-
-	nents = dma_map_sg(buf->dev, buf->sgt.sgl, buf->sgt.orig_nents,
-			   DMA_BIDIRECTIONAL);
-	if (nents <= 0)
-		return -ENOMEM;
-
-	next = sg_dma_address(buf->sgt.sgl);
-	for_each_sg(buf->sgt.sgl, sg, nents, i) {
-		if (sg_dma_address(sg) != next)
-			break;
-		next += sg_dma_len(sg);
-		mapped += sg_dma_len(sg);
-	}
-	if (mapped < size) {
-		dma_unmap_sg(buf->dev, buf->sgt.sgl, buf->sgt.orig_nents,
-			     DMA_BIDIRECTIONAL);
-		return -EFBIG;
-	}
-	buf->iova = sg_dma_address(buf->sgt.sgl);
-
-	return 0;
-}
-
-static void vcu_reserve_give_back(struct sg_table *sgt)
-{
-	struct scatterlist *sg;
-	int i;
-
-	mutex_lock(&vcu_reserve_lock);
-	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i)
-		vcu_chunks[vcu_chunks_free++] = sg_page(sg);
-	mutex_unlock(&vcu_reserve_lock);
-}
-
-static int vcu_buf_from_reserve(struct vcu_buf *buf, unsigned long size)
-{
-	unsigned long n = DIV_ROUND_UP(size, VCU_CHUNK_SIZE);
-	struct scatterlist *sg;
-	struct page **pages;
-	unsigned int used, j;
-	int i, ret;
-
-	if (!n || n > READ_ONCE(vcu_chunks_total))
-		return -ENOSPC;
-
-	ret = sg_alloc_table(&buf->sgt, n, GFP_KERNEL);
-	if (ret)
-		return ret;
-	pages = kvmalloc_array(n << VCU_CHUNK_ORDER, sizeof(*pages),
-			       GFP_KERNEL);
-	if (!pages) {
-		ret = -ENOMEM;
-		goto err_table;
-	}
-
-	mutex_lock(&vcu_reserve_lock);
-	if (n > vcu_chunks_free) {
-		mutex_unlock(&vcu_reserve_lock);
-		pr_info("[VCU] set aside memory is full, %lu bytes from ION\n",
-			size);
-		ret = -ENOSPC;
-		goto err_pages;
-	}
-	for_each_sg(buf->sgt.sgl, sg, n, i)
-		sg_set_page(sg, vcu_chunks[--vcu_chunks_free], VCU_CHUNK_SIZE,
-			    0);
-	/* How much of it videos really need, in steps of 4MB */
-	used = vcu_chunks_total - vcu_chunks_free;
-	if (used >= vcu_chunks_peak + (4UL << 20) / VCU_CHUNK_SIZE) {
-		vcu_chunks_peak = used;
-		pr_info("[VCU] %lu MB of the set aside memory in use\n",
-			(used * VCU_CHUNK_SIZE) >> 20);
-	}
-	mutex_unlock(&vcu_reserve_lock);
-
-	/* The last video must not show through. Mapping cleans the cache. */
-	for_each_sg(buf->sgt.sgl, sg, n, i) {
-		memset(page_address(sg_page(sg)), 0, VCU_CHUNK_SIZE);
-		for (j = 0; j < (1U << VCU_CHUNK_ORDER); j++)
-			pages[(i << VCU_CHUNK_ORDER) + j] = sg_page(sg) + j;
-	}
-
-	ret = vcu_buf_map(buf, size);
-	if (ret)
-		goto err_chunks;
-	buf->vaddr = vmap(pages, n << VCU_CHUNK_ORDER, VM_MAP, PAGE_KERNEL);
-	if (!buf->vaddr) {
-		dma_unmap_sg(buf->dev, buf->sgt.sgl, buf->sgt.orig_nents,
-			     DMA_BIDIRECTIONAL);
-		ret = -ENOMEM;
-		goto err_chunks;
-	}
-	kvfree(pages);
-
-	return 0;
-
-err_chunks:
-	vcu_reserve_give_back(&buf->sgt);
-err_pages:
-	kvfree(pages);
-err_table:
-	sg_free_table(&buf->sgt);
-
-	return ret;
-}
-
 static int vcu_buf_from_ion(struct vcu_buf *buf, unsigned long size,
 			    s64 *pages_ms)
 {
 	struct ion_client *client = vcu_ion_get_client();
 	struct scatterlist *src, *dst;
 	struct sg_table *pages;
+	unsigned long mapped = 0;
+	dma_addr_t next;
 	ktime_t start;
-	int i, ret;
+	int i, nents, ret;
 
 	if (!client)
 		return -ENODEV;
@@ -231,10 +97,8 @@ static int vcu_buf_from_ion(struct vcu_buf *buf, unsigned long size,
 	buf->handle = ion_alloc(client, size, 0, ION_HEAP_CAMERA_MASK,
 				ION_FLAG_CACHED | ION_FLAG_CACHED_NEEDS_SYNC);
 	*pages_ms = ktime_ms_delta(ktime_get(), start);
-	if (IS_ERR_OR_NULL(buf->handle)) {
-		buf->handle = NULL;
+	if (IS_ERR_OR_NULL(buf->handle))
 		return -ENOMEM;
-	}
 
 	buf->vaddr = ion_map_kernel(client, buf->handle);
 	if (IS_ERR_OR_NULL(buf->vaddr)) {
@@ -253,21 +117,101 @@ static int vcu_buf_from_ion(struct vcu_buf *buf, unsigned long size,
 		dst = sg_next(dst);
 	}
 
-	ret = vcu_buf_map(buf, size);
-	if (ret)
+	nents = dma_map_sg(buf->dev, buf->sgt.sgl, buf->sgt.orig_nents,
+			   DMA_BIDIRECTIONAL);
+	if (nents <= 0) {
+		ret = -ENOMEM;
 		goto err_free_table;
+	}
+
+	/* The VCU is given one address and a length */
+	next = sg_dma_address(buf->sgt.sgl);
+	for_each_sg(buf->sgt.sgl, dst, nents, i) {
+		if (sg_dma_address(dst) != next)
+			break;
+		next += sg_dma_len(dst);
+		mapped += sg_dma_len(dst);
+	}
+	if (mapped < size) {
+		ret = -EFBIG;
+		goto err_unmap_sg;
+	}
+	buf->iova = sg_dma_address(buf->sgt.sgl);
 
 	return 0;
 
+err_unmap_sg:
+	dma_unmap_sg(buf->dev, buf->sgt.sgl, buf->sgt.orig_nents,
+		     DMA_BIDIRECTIONAL);
 err_free_table:
 	sg_free_table(&buf->sgt);
 err_unmap_kernel:
 	ion_unmap_kernel(client, buf->handle);
 err_free:
 	ion_free(client, buf->handle);
-	buf->handle = NULL;
 
 	return ret;
+}
+
+static void vcu_buf_release(struct vcu_buf *buf)
+{
+	dma_unmap_sg(buf->dev, buf->sgt.sgl, buf->sgt.orig_nents,
+		     DMA_BIDIRECTIONAL);
+	sg_free_table(&buf->sgt);
+	ion_unmap_kernel(vcu_ion_client, buf->handle);
+	ion_free(vcu_ion_client, buf->handle);
+	kfree(buf);
+}
+
+static struct vcu_buf *vcu_idle_take(struct device *dev, unsigned long size)
+{
+	struct vcu_buf *buf, *found = NULL;
+
+	mutex_lock(&vcu_idle_lock);
+	list_for_each_entry(buf, &vcu_idle, idle) {
+		if (buf->size == size && buf->dev == dev) {
+			list_del(&buf->idle);
+			vcu_idle_bytes -= size;
+			found = buf;
+			break;
+		}
+	}
+	mutex_unlock(&vcu_idle_lock);
+
+	if (found) {
+		/* A fresh buffer is zeroed, and the last video must not show */
+		memset(found->vaddr, 0, PAGE_ALIGN(size));
+		dma_sync_sg_for_device(dev, found->sgt.sgl,
+				       found->sgt.orig_nents,
+				       DMA_BIDIRECTIONAL);
+	}
+
+	return found;
+}
+
+static void vcu_idle_add(struct vcu_buf *buf)
+{
+	unsigned long max = (unsigned long)READ_ONCE(idle_buffer_mb) << 20;
+	struct vcu_buf *old, *tmp;
+	LIST_HEAD(drop);
+
+	mutex_lock(&vcu_idle_lock);
+	if (buf->size <= VCU_IDLE_MAX_ONE) {
+		list_add(&buf->idle, &vcu_idle);
+		vcu_idle_bytes += buf->size;
+		buf = NULL;
+	}
+	while (vcu_idle_bytes > max) {
+		old = list_last_entry(&vcu_idle, struct vcu_buf, idle);
+		list_move(&old->idle, &drop);
+		vcu_idle_bytes -= old->size;
+	}
+	mutex_unlock(&vcu_idle_lock);
+
+	if (buf)
+		vcu_buf_release(buf);
+	list_for_each_entry_safe(old, tmp, &drop, idle)
+		vcu_buf_release(old);
 }
 
 static void *vcu_buf_alloc(struct device *dev, unsigned long attrs,
@@ -279,25 +223,29 @@ static void *vcu_buf_alloc(struct device *dev, unsigned long attrs,
 	s64 ms, pages_ms = 0;
 	int ret;
 
+	buf = vcu_idle_take(dev, size);
+	if (buf)
+		return buf;
+
 	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
 	if (!buf)
 		return ERR_PTR(-ENOMEM);
 	buf->dev = dev;
+	buf->size = size;
 
-	if (vcu_buf_from_reserve(buf, size)) {
-		ret = vcu_buf_from_ion(buf, size, &pages_ms);
-		if (ret) {
-			pr_info("[VCU] %lu bytes from ION failed (%d), using dma-contig\n",
-				size, ret);
-			buf->dc_priv = dc->alloc(dev, attrs, size, dma_dir,
-						 gfp_flags);
-			if (IS_ERR_OR_NULL(buf->dc_priv)) {
-				kfree(buf);
-				return ERR_PTR(-ENOMEM);
-			}
-			buf->iova = *(dma_addr_t *)dc->cookie(buf->dc_priv);
-			buf->vaddr = dc->vaddr(buf->dc_priv);
+	ret = vcu_buf_from_ion(buf, size, &pages_ms);
+	if (ret) {
+		pr_info("[VCU] %lu bytes from ION failed (%d), using dma-contig\n",
+			size, ret);
+		buf->dc_priv = dc->alloc(dev, attrs, size, dma_dir, gfp_flags);
+		if (IS_ERR_OR_NULL(buf->dc_priv)) {
+			kfree(buf);
+			return ERR_PTR(-ENOMEM);
 		}
+		buf->iova = *(dma_addr_t *)dc->cookie(buf->dc_priv);
+		buf->vaddr = dc->vaddr(buf->dc_priv);
+	} else {
+		pr_info_once("[VCU] video buffers come from ION\n");
 	}
 
 	ms = ktime_ms_delta(ktime_get(), start);
@@ -315,20 +263,9 @@ static void vcu_buf_put(void *buf_priv)
 	if (buf->dc_priv) {
 		vb2_dma_contig_memops.put(buf->dc_priv);
 		kfree(buf);
-		return;
-	}
-
-	dma_unmap_sg(buf->dev, buf->sgt.sgl, buf->sgt.orig_nents,
-		     DMA_BIDIRECTIONAL);
-	if (buf->handle) {
-		ion_unmap_kernel(vcu_ion_client, buf->handle);
-		ion_free(vcu_ion_client, buf->handle);
 	} else {
-		vunmap(buf->vaddr);
-		vcu_reserve_give_back(&buf->sgt);
+		vcu_idle_add(buf);
 	}
-	sg_free_table(&buf->sgt);
-	kfree(buf);
 }
 
 static void *vcu_buf_cookie(void *buf_priv)
@@ -350,10 +287,6 @@ static const struct vb2_mem_ops vcu_buf_memops = {
 };
 #else
 #define vcu_buf_memops vb2_dma_contig_memops
-
-static inline void vcu_reserve_fill(void)
-{
-}
 #endif
 
 struct mtk_vcu_queue *mtk_vcu_mem_init(struct device *dev,
@@ -374,7 +307,6 @@ struct mtk_vcu_queue *mtk_vcu_mem_init(struct device *dev,
 	vcu_queue->num_buffers = 0;
 	vcu_queue->map_buf_pa = 0;
 	mutex_init(&vcu_queue->mmap_lock);
-	vcu_reserve_fill();
 
 	return vcu_queue;
 }
