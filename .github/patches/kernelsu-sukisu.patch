@@ -116,6 +116,19 @@ index 46a40fa..01eb560 100644
  #endif
  
  #define INIT_PATH "/system/bin/init"
+diff --git a/kernel/preinit/runner/nolibc/sys/mount.h b/kernel/preinit/runner/nolibc/sys/mount.h
+index e39ec02..4b4a966 100644
+--- a/kernel/preinit/runner/nolibc/sys/mount.h
++++ b/kernel/preinit/runner/nolibc/sys/mount.h
+@@ -12,7 +12,7 @@
+ 
+ #include "../sys.h"
+ 
+-#include <linux/mount.h>
++#include <linux/fs.h>
+ 
+ /*
+  * int mount(const char *source, const char *target,
 diff --git a/kernel/runtime/ksud.c b/kernel/runtime/ksud.c
 index 930aa46..e42b778 100644
 --- a/kernel/runtime/ksud.c
