@@ -66,6 +66,9 @@ jobs:
           if [ "$SELINUX_PERMISSIVE" = "true" ]; then
             grep -q '^CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE=y' out/.config
           fi
+          # this branch is the unrooted build
+          ! grep -q '^CONFIG_KSU=y' out/.config
+          grep -E '^CONFIG_ANDROID_BINDER_(IPC|DEVICES)=|^CONFIG_ANDROID_BINDERFS=' out/.config || true
 
       - name: Build Image.gz
         run: |
@@ -95,7 +98,7 @@ jobs:
           cp out/arch/arm64/boot/Image.gz ak/Image.gz
           SEL="SELinux normal"
           [ "$SELINUX_PERMISSIVE" = "true" ] && SEL="SELinux forced permissive"
-          sed -i "s|^kernel.string=.*|kernel.string=Everpal: Aqua Kernel + BakaSU, ColorOS 17 test ${LABEL} (${SEL}, ${SHORT})|" ak/anykernel.sh
+          sed -i "s|^kernel.string=.*|kernel.string=Everpal: Aqua Kernel, unrooted (no KernelSU), ColorOS 17 test ${LABEL} (${SEL}, ${SHORT})|" ak/anykernel.sh
           (cd ak && zip -q -r -X "../${NAME}.zip" .)
           unzip -tq "${NAME}.zip"
           unzip -Z1 "${NAME}.zip" | sort | head -30
