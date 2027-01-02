@@ -24,6 +24,11 @@
 
 #include <linux/uaccess.h>
 #include <asm/unistd.h>
+#ifdef CONFIG_KSU_SUSFS
+#include <linux/jump_label.h>
+extern struct static_key_true ksu_is_init_rc_hook_enabled;
+extern int ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr);
+#endif // #ifdef CONFIG_KSU_SUSFS
 
 const struct file_operations generic_ro_fops = {
 	.llseek		= generic_file_llseek,
@@ -572,6 +577,11 @@ SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)
 {
 	struct fd f = fdget_pos(fd);
 	ssize_t ret = -EBADF;
+
+#ifdef CONFIG_KSU_SUSFS
+	if (static_branch_unlikely(&ksu_is_init_rc_hook_enabled))
+		ksu_handle_sys_read(fd, &buf, &count);
+#endif // #ifdef CONFIG_KSU_SUSFS
 
 	if (f.file) {
 		loff_t pos = file_pos_read(f.file);

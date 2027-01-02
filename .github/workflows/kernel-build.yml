@@ -1,49 +1,101 @@
-name: Build everpal kernel (4.14, ColorOS 17 test)
+name: Build everpal kernel (4.14, SUSFS v2.4.0 Multi-KSU)
 
 on:
   workflow_dispatch:
     inputs:
+      ksu_variant:
+        description: "KernelSU variant to build (all builds all variants in parallel)"
+        type: choice
+        default: "all"
+        options:
+          - all
+          - bakasu
+          - sukisu-ultra
+          - ksun
+          - vanilla
       selinux_permissive:
         description: "Force SELinux permissive inside the kernel (setenforce is ignored)"
         type: boolean
         default: true
       label:
-        description: "Name part of the zip, e.g. A17-test1"
+        description: "Name suffix for the zip, e.g. A17-susfs"
         type: string
-        default: "A17-test1"
+        default: "A17-susfs"
 
 permissions:
   contents: read
 
 jobs:
+  prepare-matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        run: |
+          if [ "${{ inputs.ksu_variant }}" = "all" ] || [ -z "${{ inputs.ksu_variant }}" ]; then
+            echo 'matrix={"variant":["bakasu","sukisu-ultra","ksun","vanilla"]}' >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix={\"variant\":[\"${{ inputs.ksu_variant }}\"]}" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: prepare-matrix
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
     env:
-      # same compiler as every test kernel so far (build.sh on the PC)
       CLANG_URL: https://github.com/ZyCromerZ/Clang/releases/download/22.0.0git-20250928-release/Clang-22.0.0git-20250928.tar.gz
-      KBUILD_BUILD_USER: aqua
-      KBUILD_BUILD_HOST: everpal
+      KBUILD_BUILD_USER: android-build
+      KBUILD_BUILD_HOST: localhost
       SELINUX_PERMISSIVE: ${{ inputs.selinux_permissive }}
       LABEL: ${{ inputs.label }}
+      KSU_VARIANT: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
           submodules: true
 
-      - name: KernelSU patch (DMA-BUF heaps for Codec2 on Android 17)
+      - name: Setup KernelSU variant (${{ matrix.variant }})
         run: |
-          # BakaSU refuses to build unless it is a real git submodule, so the patch is applied on top of the
-          # public commit the submodule points at.
-          git -C KernelSU apply --check ../.github/patches/kernelsu-dma-heaps.patch
-          git -C KernelSU apply ../.github/patches/kernelsu-dma-heaps.patch
-          git -C KernelSU diff --stat
+          case "$KSU_VARIANT" in
+            bakasu)
+              git -C KernelSU apply --check ../.github/patches/kernelsu-dma-heaps.patch
+              git -C KernelSU apply ../.github/patches/kernelsu-dma-heaps.patch
+              git -C KernelSU apply --check ../.github/patches/bakasu-gate-magic2.patch
+              git -C KernelSU apply ../.github/patches/bakasu-gate-magic2.patch
+              git -C KernelSU diff --stat
+              ;;
+            sukisu-ultra)
+              rm -rf KernelSU
+              git clone --depth=1 --branch builtin https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+              git -C KernelSU apply --check ../.github/patches/kernelsu-sukisu.patch
+              git -C KernelSU apply ../.github/patches/kernelsu-sukisu.patch
+              git -C KernelSU diff --stat
+              ;;
+            ksun)
+              rm -rf KernelSU
+              git clone --depth=1 --branch legacy https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU
+              git -C KernelSU apply --check ../.github/patches/kernelsu-ksun.patch
+              git -C KernelSU apply ../.github/patches/kernelsu-ksun.patch
+              git -C KernelSU diff --stat
+              ;;
+            vanilla)
+              echo "Vanilla unrooted build (KSU disabled)"
+              ;;
+            *)
+              echo "Unknown KSU_VARIANT=$KSU_VARIANT"
+              exit 1
+              ;;
+          esac
 
       - name: Host tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bc bison flex libssl-dev libelf-dev cpio zip unzip xz-utils lz4 python3 libncurses-dev
+          sudo apt-get install -y --no-install-recommends bc bison flex libssl-dev libelf-dev cpio zip unzip xz-utils lz4 python3 libncurses-dev rsync
           df -h / /mnt | sed -n 1,3p
 
       - name: Clang
@@ -61,11 +113,33 @@ jobs:
           if [ "$SELINUX_PERMISSIVE" = "true" ]; then
             echo 'CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE=y' >> out/.config
           fi
+          case "$KSU_VARIANT" in
+            vanilla)
+              sed -i '/^CONFIG_KSU/d' out/.config
+              echo '# CONFIG_KSU is not set' >> out/.config
+              echo '# CONFIG_KSU_SUSFS is not set' >> out/.config
+              ;;
+            ksun)
+              echo 'CONFIG_KSU_MANUAL_HOOK=y' >> out/.config
+              ;;
+          esac
           $M olddefconfig
-          grep -E '^(# )?CONFIG_(SECURITY_SELINUX_FORCE_PERMISSIVE|SECURITY_SELINUX_DEVELOP|KSU)[= ]' out/.config
+          grep -E '^(# )?CONFIG_(SECURITY_SELINUX_FORCE_PERMISSIVE|SECURITY_SELINUX_DEVELOP|KSU|KSU_SUSFS|KSU_MULTI_MANAGER_SUPPORT)[= _]' out/.config || true
           if [ "$SELINUX_PERMISSIVE" = "true" ]; then
             grep -q '^CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE=y' out/.config
           fi
+          if [ "$KSU_VARIANT" = "vanilla" ]; then
+            ! grep -q '^CONFIG_KSU=y' out/.config
+            ! grep -q '^CONFIG_KSU_SUSFS=y' out/.config
+          else
+            for sym in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MOUNT CONFIG_KSU_SUSFS_SUS_KSTAT CONFIG_KSU_SUSFS_SPOOF_UNAME CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG CONFIG_KSU_SUSFS_OPEN_REDIRECT CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER; do
+              grep -q "^${sym}=y" out/.config || { echo "Missing ${sym}=y"; exit 1; }
+            done
+            if [ "$KSU_VARIANT" = "bakasu" ]; then
+              grep -q '^CONFIG_KSU_MULTI_MANAGER_SUPPORT=y' out/.config
+            fi
+          fi
+          $M headers_install
 
       - name: Build Image.gz
         run: |
@@ -79,7 +153,7 @@ jobs:
           if [ $rc -ne 0 ]; then
             echo "make failed rc=$rc, first errors:"
             grep -anE 'error:|\*\*\*|undefined reference|No rule' build.log | head -40
-            tail -n 20 build.log
+            tail -n 30 build.log
             exit 1
           fi
           tail -n 5 build.log
@@ -89,13 +163,13 @@ jobs:
       - name: Package AnyKernel3 zip
         run: |
           SHORT="$(git rev-parse --short HEAD)"
-          NAME="AquaKernel-4.14-everpal-${LABEL}-${SHORT}"
+          NAME="AquaKernel-4.14-everpal-${KSU_VARIANT}-${LABEL}-${SHORT}"
           cp -a .github/anykernel3 ak
           mkdir -p ak/ramdisk ak/modules/system/lib/modules ak/patch
           cp out/arch/arm64/boot/Image.gz ak/Image.gz
           SEL="SELinux normal"
           [ "$SELINUX_PERMISSIVE" = "true" ] && SEL="SELinux forced permissive"
-          sed -i "s|^kernel.string=.*|kernel.string=Everpal: Aqua Kernel + BakaSU, ColorOS 17 test ${LABEL} (${SEL}, ${SHORT})|" ak/anykernel.sh
+          sed -i "s|^kernel.string=.*|kernel.string=Everpal: Aqua Kernel + ${KSU_VARIANT} + SUSFS v2.4.0 (${LABEL}, ${SEL}, ${SHORT})|" ak/anykernel.sh
           (cd ak && zip -q -r -X "../${NAME}.zip" .)
           unzip -tq "${NAME}.zip"
           unzip -Z1 "${NAME}.zip" | sort | head -30
@@ -107,7 +181,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: everpal-kernel-${{ inputs.label }}
+          name: everpal-kernel-${{ matrix.variant }}-${{ inputs.label }}
           path: |
             upload/*
             build.log

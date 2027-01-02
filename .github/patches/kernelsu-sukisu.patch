@@ -1,0 +1,132 @@
+diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
+index f458e56..d5db02d 100644
+--- a/kernel/feature/sucompat.c
++++ b/kernel/feature/sucompat.c
+@@ -1,7 +1,11 @@
+ #define SU_PATH "/system/bin/su"
+ #define SH_PATH "/system/bin/sh"
+ 
++#ifdef CONFIG_KSU_SUSFS
++DEFINE_STATIC_KEY_TRUE(ksu_su_compat_enabled);
++#else
+ bool ksu_su_compat_enabled __read_mostly = true;
++#endif
+ 
+ static const char su_path[] = SU_PATH;
+ static const char sh_path[] = SH_PATH;
+@@ -9,14 +13,25 @@ static const char ksud_path[] = KSUD_PATH;
+ 
+ static int su_compat_feature_get(u64 *value)
+ {
++#ifdef CONFIG_KSU_SUSFS
++    *value = static_key_enabled(&ksu_su_compat_enabled) ? 1 : 0;
++#else
+     *value = ksu_su_compat_enabled ? 1 : 0;
++#endif
+     return 0;
+ }
+ 
+ static int su_compat_feature_set(u64 value)
+ {
+     bool enable = value != 0;
++#ifdef CONFIG_KSU_SUSFS
++    if (enable)
++        static_branch_enable(&ksu_su_compat_enabled);
++    else
++        static_branch_disable(&ksu_su_compat_enabled);
++#else
+     ksu_su_compat_enabled = enable;
++#endif
+     pr_info("su_compat: set to %d\n", enable);
+     return 0;
+ }
+diff --git a/kernel/feature/sucompat.h b/kernel/feature/sucompat.h
+index 4bc7437..9d5f3ec 100644
+--- a/kernel/feature/sucompat.h
++++ b/kernel/feature/sucompat.h
+@@ -3,7 +3,11 @@
+ #include <asm/ptrace.h>
+ #include <linux/types.h>
+ 
++#ifdef CONFIG_KSU_SUSFS
++extern struct static_key_true ksu_su_compat_enabled;
++#else
+ extern bool ksu_su_compat_enabled;
++#endif
+ 
+ #ifdef CONFIG_KSU_SUSFS
+ int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);
+diff --git a/kernel/ksu_main.c b/kernel/ksu_main.c
+index 60bc765..4cdaccb 100644
+--- a/kernel/ksu_main.c
++++ b/kernel/ksu_main.c
+@@ -124,6 +124,12 @@
+ #include "feature/sulog.c"
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+ #include "feature/selinux_hide.c"
++#elif defined(CONFIG_KSU_SUSFS)
++bool ksu_selinux_hide_running __read_mostly = false;
++bool ksu_selinux_hide_enabled __read_mostly = false;
++struct page *fake_status = NULL;
++DEFINE_STATIC_KEY_FALSE(fake_status_initialize_key);
++void initialize_fake_status(void) {}
+ #endif
+ #include "feature/shell_su_adb_only.c"
+ #include "feature/mount_hide.c"
+diff --git a/kernel/runtime/ksud.c b/kernel/runtime/ksud.c
+index 930aa46..e42b778 100644
+--- a/kernel/runtime/ksud.c
++++ b/kernel/runtime/ksud.c
+@@ -23,6 +23,12 @@ static const char KERNEL_SU_RC[] =
+     " boot-completed\n"
+     "\n"
+ 
++#ifdef CONFIG_ION_DMA_HEAPS
++    "on init && property:ro.build.version.sdk=37\n"
++    "    setprop debug.c2.use_dmabufheaps 1\n"
++    "\n"
++#endif
++
+     "\n";
+ 
+ static void stop_vfs_read_hook();
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+index 8e9f13d..14fc58a 100644
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -432,6 +432,9 @@ int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user
+         case CMD_SUSFS_ADD_SUS_PATH_LOOP:
+             susfs_add_sus_path_loop(arg);
+             return 0;
++        case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:
++            susfs_set_sus_path_uid_filter(arg);
++            return 0;
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS:
+@@ -496,8 +499,11 @@ int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user
+         }
+     }
+ 
+-    if (magic2 == KSU_INSTALL_MAGIC2)
++    if (magic2 == KSU_INSTALL_MAGIC2) {
++        if (current_uid().val != 0 && !allowed_for_su())
++            return -EPERM;
+         return ksu_supercall_reboot_handler(arg);
++    }
+ 
+     return -EINVAL;
+ }
+diff --git a/kernel/supercall/supercall.c b/kernel/supercall/supercall.c
+index 603ec62..f59b99f 100644
+--- a/kernel/supercall/supercall.c
++++ b/kernel/supercall/supercall.c
+@@ -156,6 +156,8 @@ int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user
+ 
+     // Check if this is a request to install KSU fd
+     if (magic2 == KSU_INSTALL_MAGIC2) {
++        if (current_uid().val != 0 && !allowed_for_su())
++            return -EPERM;
+         return ksu_handle_fd_request(argp);
+     }
+ 

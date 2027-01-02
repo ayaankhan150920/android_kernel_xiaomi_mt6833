@@ -1,0 +1,18 @@
+diff --git a/kernel/supercall/supercall.c b/kernel/supercall/supercall.c
+index bdd763f..255dd82 100644
+--- a/kernel/supercall/supercall.c
++++ b/kernel/supercall/supercall.c
+@@ -119,7 +119,12 @@ int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user
+ 
+     // Check if this is a request to install KSU fd
+     if (magic2 == KSU_INSTALL_MAGIC2) {
+-        int fd = ksu_install_fd();
++        int fd;
++
++        if (ksu_get_uid_t(current_uid()) != 0 && !allowed_for_su())
++            return -EPERM;
++
++        fd = ksu_install_fd();
+         pr_info("[%d] install ksu fd: %d\n", current->pid, fd);
+ 
+         if (copy_to_user((int __user *)*arg, &fd, sizeof(fd))) {
