@@ -2544,10 +2544,9 @@ static int mtk_vcu_probe(struct platform_device *pdev)
 	dev_dbg(dev, "vcu io_domain: %p,vcuid:%d\n",
 		vcu_mtkdev[vcuid]->io_domain,
 		vcuid);
-	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+	ret = dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(64));
 	if (ret) {
-		ret = dma_set_mask_and_coherent(&pdev->dev,
-						DMA_BIT_MASK(32));
+		ret = dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(32));
 		if (ret) {
 			dev_info(&pdev->dev, "64-bit DMA enable failed\n");
 			return ret;
