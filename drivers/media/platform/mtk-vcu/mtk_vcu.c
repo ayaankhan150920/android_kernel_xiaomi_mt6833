@@ -1734,9 +1734,8 @@ static int mtk_vcu_mmap(struct file *file, struct vm_area_struct *vma)
 	/* Handle raw IOVA mmap when VCU_SET_MMAP_TYPE selects an MM type */
 	if (vcu_queue->map_buf_type == MAP_TYPE_SHMEM_MM ||
 	    vcu_queue->map_buf_type == MAP_TYPE_SHMEM_MM_CACHEABLE) {
-		/* MM_RANGE is the last valid address, the top page ends on it */
-		if (pa_start > MAP_SHMEM_MM_RANGE ||
-		    length - 1 > MAP_SHMEM_MM_RANGE - pa_start) {
+		if (pa_start >= MAP_SHMEM_MM_RANGE ||
+		    length > MAP_SHMEM_MM_RANGE - pa_start) {
 			dev_info(vcu_dev->dev, "[VCU] bad iova 0x%lx len 0x%lx\n",
 				 pa_start, length);
 			return -EINVAL;
