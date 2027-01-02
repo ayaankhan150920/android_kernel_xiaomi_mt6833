@@ -116,10 +116,18 @@ index acda13d..5ef781e 100644
  		ksu_file_wrapper_init();
  
 diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
-index f6bd4da..8d7312b 100644
+index f6bd4da..b90e7f5 100644
 --- a/kernel/feature/sucompat.c
 +++ b/kernel/feature/sucompat.c
-@@ -41,18 +41,33 @@
+@@ -6,6 +6,7 @@
+ #include <linux/cred.h>
+ #include <linux/fs.h>
+ #include <linux/types.h>
++#include <linux/jump_label.h>
+ #include <linux/version.h>
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+ #include <linux/pgtable.h>
+@@ -41,18 +42,33 @@
  #define SU_PATH "/system/bin/su"
  #define SH_PATH "/system/bin/sh"
  
@@ -153,7 +161,7 @@ index f6bd4da..8d7312b 100644
  	pr_info("su_compat: set to %d\n", enable);
  	return 0;
  }
-@@ -78,6 +93,46 @@ static char __user *ksud_user_path(void)
+@@ -78,6 +94,46 @@ static char __user *ksud_user_path(void)
  	return userspace_stack_buffer(ksud_path, sizeof(ksud_path));
  }
  
@@ -200,7 +208,7 @@ index f6bd4da..8d7312b 100644
  int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
  		int *mode, int *__unused_flags)
  {
-@@ -133,6 +188,8 @@ int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)
+@@ -133,6 +189,8 @@ int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags)
  
  	return 0;
  }
@@ -209,7 +217,7 @@ index f6bd4da..8d7312b 100644
  
  static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
  		const char __user *const __user *argv_user, bool execveat,
-@@ -152,7 +209,7 @@ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
+@@ -152,7 +210,7 @@ static long ksu_handle_execve_sucompat_common(const char __user **filename_user,
  	if (unlikely(!filename_user))
  		goto do_orig_execve;
  
@@ -218,7 +226,7 @@ index f6bd4da..8d7312b 100644
  		goto do_orig_execve;
  
  	if (!ksu_is_allow_uid_for_current(current_uid().val))
-@@ -245,18 +302,35 @@ int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
+@@ -245,18 +303,35 @@ int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
  	if (unlikely(!filename_ptr))
  		return 0;
  
@@ -256,12 +264,14 @@ index f6bd4da..8d7312b 100644
  	pr_info("do_execveat_common su found\n");
  
 diff --git a/kernel/feature/sucompat.h b/kernel/feature/sucompat.h
-index 25819ad..7ab5f82 100644
+index 25819ad..5679ac0 100644
 --- a/kernel/feature/sucompat.h
 +++ b/kernel/feature/sucompat.h
-@@ -2,15 +2,24 @@
+@@ -1,16 +1,26 @@
+ #ifndef __KSU_H_SUCOMPAT
  #define __KSU_H_SUCOMPAT
  #include <linux/types.h>
++#include <linux/jump_label.h>
  
 +#ifdef CONFIG_KSU_SUSFS
 +extern struct static_key_true ksu_su_compat_enabled;
@@ -321,10 +331,18 @@ index 3dddf93..b16ed3c 100644
  
      pr_info("handle_setresuid from %d to %d\n", old_uid, new_uid);
 diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
-index cb24420..302a8f6 100644
+index cb24420..6df0725 100644
 --- a/kernel/runtime/ksud_integration.c
 +++ b/kernel/runtime/ksud_integration.c
-@@ -67,6 +67,12 @@ static const char KERNEL_SU_RC[] =
+@@ -27,6 +27,7 @@
+ #endif
+ #include <linux/printk.h>
+ #include <linux/types.h>
++#include <linux/jump_label.h>
+ #include <linux/uaccess.h>
+ #include <linux/namei.h>
+ #include <linux/workqueue.h>
+@@ -67,6 +68,12 @@ static const char KERNEL_SU_RC[] =
  	"    exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " boot-completed\n"
  	"\n"
  
@@ -337,7 +355,7 @@ index cb24420..302a8f6 100644
  	"\n";
  
  // Prefer /metadata/watchdog/ when present, else /metadata.
-@@ -178,6 +184,10 @@ bool ksu_init_rc_hook __read_mostly = true;
+@@ -178,6 +185,10 @@ bool ksu_init_rc_hook __read_mostly = true;
  // integration points), so they must exist in every build configuration
  bool __maybe_unused ksu_vfs_read_hook = true;
  bool ksu_input_hook __read_mostly = true;
@@ -348,7 +366,7 @@ index cb24420..302a8f6 100644
  bool ksu_execveat_hook __read_mostly = true;
  
  #define MAX_ARG_STRINGS 0x7FFFFFFF
-@@ -617,7 +627,11 @@ static void ksu_apply_init_rc_proxy(struct file *file)
+@@ -617,7 +628,11 @@ static void ksu_apply_init_rc_proxy(struct file *file)
      file->f_op = &fops_proxy;
  }
  
@@ -360,7 +378,7 @@ index cb24420..302a8f6 100644
  {
      struct file *file;
  
-@@ -628,17 +642,29 @@ void ksu_handle_sys_read(unsigned int fd)
+@@ -628,17 +643,29 @@ void ksu_handle_sys_read(unsigned int fd)
       */
  #ifndef KSU_KPROBES_HOOK
      if (likely(!ksu_init_rc_hook))
@@ -391,7 +409,7 @@ index cb24420..302a8f6 100644
  }
  
  static unsigned int volumedown_pressed_count = 0;
-@@ -1042,6 +1068,9 @@ void stop_init_rc_hook()
+@@ -1042,6 +1069,9 @@ void stop_init_rc_hook()
      pr_info("unregister init_rc_hook kprobe: %d!\n", ret);
  #else
  	ksu_init_rc_hook = false;
@@ -401,7 +419,7 @@ index cb24420..302a8f6 100644
  	pr_info("stop init_rc_hook\n");
  #endif
  }
-@@ -1072,6 +1101,9 @@ void ksu_stop_input_hook_runtime()
+@@ -1072,6 +1102,9 @@ void ksu_stop_input_hook_runtime()
  		return;
  	}
  	ksu_input_hook = false;
@@ -412,29 +430,29 @@ index cb24420..302a8f6 100644
  #endif
  }
 diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
-index 258ca81..80cb661 100644
+index 258ca81..9854f2f 100644
 --- a/kernel/selinux/selinux.c
 +++ b/kernel/selinux/selinux.c
-@@ -208,6 +208,10 @@ void cache_sid(void)
+@@ -19,6 +19,8 @@
+  * string-based comparison path; this degrades performance only and
+  * does not cause a functional failure.
+  */
++u32 susfs_ksu_sid = 0;
++u32 susfs_priv_app_sid = 0;
+ static u32 cached_su_sid __read_mostly = 0;
+ static u32 cached_zygote_sid __read_mostly = 0;
+ static u32 cached_adbd_sid __read_mostly = 0;
+@@ -208,6 +210,9 @@ void cache_sid(void)
      } else {
          pr_info("Cached ksu_file SID: %u\n", ksu_file_sid);
      }
-+    }
 +    susfs_ksu_sid = cached_su_sid;
 +    if (security_secctx_to_secid("u:r:priv_app:s0", strlen("u:r:priv_app:s0"), &susfs_priv_app_sid))
 +        susfs_priv_app_sid = 0;
  }
  
  /*
-@@ -250,11 +254,19 @@ bool is_task_ksu_domain(const struct cred *cred)
-     return is_sid_match(cred, cached_su_sid, KERNEL_SU_CONTEXT);
- }
- 
-+u32 susfs_ksu_sid = 0;
-+u32 susfs_priv_app_sid = 0;
-+
- bool is_ksu_domain(void)
- {
+@@ -255,6 +260,11 @@ bool is_ksu_domain(void)
      return is_task_ksu_domain(current_cred());
  }
  
