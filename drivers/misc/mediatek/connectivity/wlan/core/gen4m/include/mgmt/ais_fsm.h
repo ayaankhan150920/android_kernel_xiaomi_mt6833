@@ -353,6 +353,9 @@ void aisFsmUninit(IN struct ADAPTER *prAdapter, uint8_t ucBssIndex);
 bool aisFsmIsInProcessPostpone(IN struct ADAPTER *prAdapter,
 	uint8_t ucBssIndex);
 
+bool aisFsmIsReassociation(IN struct ADAPTER *prAdapter,
+	uint8_t ucBssIndex);
+
 bool aisFsmIsInBeaconTimeout(IN struct ADAPTER *prAdapter,
 	uint8_t ucBssIndex);
 
