@@ -32,6 +32,10 @@
 #include <linux/security.h>
 #include <linux/pid_namespace.h>
 
+#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+extern bool susfs_is_priority_uid_filtered(uid_t uid);
+#endif /* CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER */
+
 int set_task_ioprio(struct task_struct *task, int ioprio)
 {
 	int err;
@@ -179,10 +183,6 @@ int ioprio_best(unsigned short aprio, unsigned short bprio)
 
 	return min(aprio, bprio);
 }
-
-#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
-extern bool susfs_is_priority_uid_filtered(uid_t uid);
-#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 
 SYSCALL_DEFINE2(ioprio_get, int, which, int, who)
 {
