@@ -100,6 +100,22 @@ index 60bc765..4cdaccb 100644
  #endif
  #include "feature/shell_su_adb_only.c"
  #include "feature/mount_hide.c"
+diff --git a/kernel/preinit/preinit.c b/kernel/preinit/preinit.c
+index 46a40fa..01eb560 100644
+--- a/kernel/preinit/preinit.c
++++ b/kernel/preinit/preinit.c
+@@ -21,8 +21,10 @@
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+ #include <linux/fdtable.h>
+ #define ksu_close_fd_compat(fd) close_fd(fd)
+-#else
++#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
+ #define ksu_close_fd_compat(fd) ksys_close(fd)
++#else
++#define ksu_close_fd_compat(fd) sys_close(fd)
+ #endif
+ 
+ #define INIT_PATH "/system/bin/init"
 diff --git a/kernel/runtime/ksud.c b/kernel/runtime/ksud.c
 index 930aa46..e42b778 100644
 --- a/kernel/runtime/ksud.c
