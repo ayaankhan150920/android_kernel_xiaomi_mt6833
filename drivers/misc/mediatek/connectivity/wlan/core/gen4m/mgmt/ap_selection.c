@@ -713,12 +713,16 @@ static u_int8_t scanSanityCheckBssDesc(struct ADAPTER *prAdapter,
 
 		/* The supplicant selected exactly this AP, e.g. because the
 		 * current AP wants us to leave. It knows the signal level.
+		 * The same is true for the AP that we reassociate with after
+		 * that failed, a weak AP is better than no connection.
 		 */
 		fgUserTarget =
-			prAisBssInfo->eConnectionState ==
+			((prAisBssInfo->eConnectionState ==
 				MEDIA_STATE_CONNECTED &&
-			prAisBssInfo->ucReasonOfDisconnect ==
-				DISCONNECT_REASON_CODE_ROAMING &&
+			  prAisBssInfo->ucReasonOfDisconnect ==
+				DISCONNECT_REASON_CODE_ROAMING) ||
+			 (aisFsmIsInProcessPostpone(prAdapter, ucBssIndex) &&
+			  aisFsmIsReassociation(prAdapter, ucBssIndex))) &&
 			((prConnSettings->eConnectionPolicy ==
 				CONNECT_BY_BSSID_HINT &&
 			  EQUAL_MAC_ADDR(prBssDesc->aucBSSID,
