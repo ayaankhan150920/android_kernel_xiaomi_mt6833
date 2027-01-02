@@ -706,11 +706,31 @@ static u_int8_t scanSanityCheckBssDesc(struct ADAPTER *prAdapter,
 	if (target &&
 	   (prAisBssInfo->eConnectionState == MEDIA_STATE_CONNECTED ||
 	    aisFsmIsInProcessPostpone(prAdapter, ucBssIndex))) {
+		struct CONNECTION_SETTINGS *prConnSettings =
+			aisGetConnSettings(prAdapter, ucBssIndex);
+		u_int8_t fgUserTarget;
 		int32_t r1, r2;
+
+		/* The supplicant selected exactly this AP, e.g. because the
+		 * current AP wants us to leave. It knows the signal level.
+		 */
+		fgUserTarget =
+			prAisBssInfo->eConnectionState ==
+				MEDIA_STATE_CONNECTED &&
+			prAisBssInfo->ucReasonOfDisconnect ==
+				DISCONNECT_REASON_CODE_ROAMING &&
+			((prConnSettings->eConnectionPolicy ==
+				CONNECT_BY_BSSID_HINT &&
+			  EQUAL_MAC_ADDR(prBssDesc->aucBSSID,
+				prConnSettings->aucBSSIDHint)) ||
+			 (prConnSettings->eConnectionPolicy ==
+				CONNECT_BY_BSSID &&
+			  EQUAL_MAC_ADDR(prBssDesc->aucBSSID,
+				prConnSettings->aucBSSID)));
 
 		r1 = RCPI_TO_dBm(target->ucRCPI);
 		r2 = RCPI_TO_dBm(prBssDesc->ucRCPI);
-		if (prBssDesc->ucRCPI < RCPI_FOR_DONT_ROAM
+		if ((!fgUserTarget && prBssDesc->ucRCPI < RCPI_FOR_DONT_ROAM)
 #if CFG_SUPPORT_NCHO
 		|| (prAdapter->rNchoInfo.fgNCHOEnabled &&
 		    (eRoamReason == ROAMING_REASON_POOR_RCPI ||
