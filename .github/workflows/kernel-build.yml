@@ -1,4 +1,4 @@
-name: Build everpal kernel (4.14, Lunaris test)
+name: Build everpal kernel (4.14, ColorOS 17)
 
 on:
   workflow_dispatch:
@@ -6,11 +6,11 @@ on:
       selinux_permissive:
         description: "Force SELinux permissive inside the kernel (setenforce is ignored)"
         type: boolean
-        default: false
+        default: true
       label:
-        description: "Name part of the zip, e.g. Lunaris-test1"
+        description: "Name part of the zip, e.g. A17-test1"
         type: string
-        default: "Lunaris-test1"
+        default: "A17-test1"
 
 permissions:
   contents: read
@@ -54,7 +54,8 @@ jobs:
             echo 'CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE=y' >> out/.config
           fi
           $M olddefconfig
-          grep -E '^(# )?CONFIG_(SECURITY_SELINUX_FORCE_PERMISSIVE|SECURITY_SELINUX_DEVELOP|KSU)[= ]' out/.config
+          grep -E '^(# )?CONFIG_(SECURITY_SELINUX_FORCE_PERMISSIVE|SECURITY_SELINUX_DEVELOP|KSU|ION_DMA_HEAPS)[= ]' out/.config
+          grep -q '^CONFIG_ION_DMA_HEAPS=y' out/.config
           if [ "$SELINUX_PERMISSIVE" = "true" ]; then
             grep -q '^CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE=y' out/.config
           fi
@@ -87,7 +88,7 @@ jobs:
           cp out/arch/arm64/boot/Image.gz ak/Image.gz
           SEL="SELinux normal"
           [ "$SELINUX_PERMISSIVE" = "true" ] && SEL="SELinux forced permissive"
-          sed -i "s|^kernel.string=.*|kernel.string=Everpal: Aqua Kernel, Lunaris ${LABEL} (${SEL}, ${SHORT})|" ak/anykernel.sh
+          sed -i "s|^kernel.string=.*|kernel.string=Everpal: Aqua Kernel, ColorOS 17 ${LABEL} (${SEL}, ${SHORT})|" ak/anykernel.sh
           (cd ak && zip -q -r -X "../${NAME}.zip" .)
           unzip -tq "${NAME}.zip"
           unzip -Z1 "${NAME}.zip" | sort | head -30
