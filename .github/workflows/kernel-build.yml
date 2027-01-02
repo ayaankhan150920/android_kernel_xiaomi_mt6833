@@ -3,34 +3,95 @@ name: Build everpal kernel (4.14, ColorOS 17)
 on:
   workflow_dispatch:
     inputs:
+      variant:
+        description: "Root variant to build (unrooted, bakasu, or both)"
+        type: choice
+        default: "both"
+        options:
+          - both
+          - unrooted
+          - bakasu
       selinux_permissive:
         description: "Force SELinux permissive inside the kernel (setenforce is ignored)"
         type: boolean
         default: true
       label:
-        description: "Name part of the zip, e.g. A17-test1"
+        description: "Optional extra suffix for the zip and artifact, e.g. test1"
         type: string
-        default: "A17-test1"
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
+  prepare-matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      branch_slug: ${{ steps.meta.outputs.branch_slug }}
+      suffix: ${{ steps.meta.outputs.suffix }}
+    steps:
+      - id: meta
+        env:
+          RAW_LABEL: ${{ inputs.label }}
+        run: |
+          slug="${GITHUB_REF_NAME//\//-}"
+          clean_label="$(printf '%s' "$RAW_LABEL" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')"
+          echo "branch_slug=$slug" >> "$GITHUB_OUTPUT"
+          if [ -n "$clean_label" ]; then
+            echo "suffix=-${clean_label}" >> "$GITHUB_OUTPUT"
+          else
+            echo "suffix=" >> "$GITHUB_OUTPUT"
+          fi
+      - id: set-matrix
+        run: |
+          case "${{ inputs.variant }}" in
+            both|"")
+              echo 'matrix={"variant":["unrooted","bakasu"]}' >> "$GITHUB_OUTPUT"
+              ;;
+            unrooted|bakasu)
+              echo "matrix={\"variant\":[\"${{ inputs.variant }}\"]}" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unknown variant=${{ inputs.variant }}"
+              exit 1
+              ;;
+          esac
+
   build:
+    needs: prepare-matrix
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-matrix.outputs.matrix) }}
     env:
       # same compiler as every test kernel so far (build.sh on the PC)
       CLANG_URL: https://github.com/ZyCromerZ/Clang/releases/download/22.0.0git-20250928-release/Clang-22.0.0git-20250928.tar.gz
       KBUILD_BUILD_USER: aqua
       KBUILD_BUILD_HOST: everpal
       SELINUX_PERMISSIVE: ${{ inputs.selinux_permissive }}
-      LABEL: ${{ inputs.label }}
+      VARIANT: ${{ matrix.variant }}
+      BRANCH_SLUG: ${{ needs.prepare-matrix.outputs.branch_slug }}
+      SUFFIX: ${{ needs.prepare-matrix.outputs.suffix }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
-          submodules: true
+
+      - name: Setup BakaSU (${{ matrix.variant }})
+        if: matrix.variant == 'bakasu'
+        run: |
+          git clone https://github.com/Baka-SU/BakaSU.git KernelSU
+          git -C KernelSU checkout --detach 5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac
+          test "$(git -C KernelSU rev-parse HEAD)" = "5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac"
+          git -C KernelSU apply --check ../.github/patches/kernelsu-dma-heaps.patch
+          git -C KernelSU apply ../.github/patches/kernelsu-dma-heaps.patch
+          git -C KernelSU diff --stat
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          git apply --check .github/patches/bakasu-manual-hooks.patch
+          git apply .github/patches/bakasu-manual-hooks.patch
+          git diff --stat
 
       - name: Host tools
         run: |
@@ -54,10 +115,20 @@ jobs:
             echo 'CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE=y' >> out/.config
           fi
           $M olddefconfig
-          grep -E '^(# )?CONFIG_(SECURITY_SELINUX_FORCE_PERMISSIVE|SECURITY_SELINUX_DEVELOP|KSU|ION_DMA_HEAPS)[= ]' out/.config
+          grep -E '^(# )?CONFIG_(SECURITY_SELINUX_FORCE_PERMISSIVE|SECURITY_SELINUX_DEVELOP|KSU|KSU_MANUAL_HOOK|KSU_SUSFS|ION_DMA_HEAPS)[= ]' out/.config || true
           grep -q '^CONFIG_ION_DMA_HEAPS=y' out/.config
           if [ "$SELINUX_PERMISSIVE" = "true" ]; then
             grep -q '^CONFIG_SECURITY_SELINUX_FORCE_PERMISSIVE=y' out/.config
+          fi
+          if [ "$VARIANT" = "bakasu" ]; then
+            grep -q '^CONFIG_KSU=y' out/.config
+            grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config
+            ! grep -q '^CONFIG_KSU_SUSFS=y' out/.config
+            $M headers_install
+          else
+            ! grep -q '^CONFIG_KSU=y' out/.config
+            test ! -e KernelSU
+            test ! -e drivers/kernelsu
           fi
 
       - name: Build Image.gz
@@ -78,17 +149,32 @@ jobs:
           tail -n 5 build.log
           test -s out/arch/arm64/boot/Image.gz
           gzip -dc out/arch/arm64/boot/Image.gz | strings | grep -m1 'Linux version'
+          if [ "$VARIANT" = "bakasu" ]; then
+            grep -E 'BakaSU|drivers/kernelsu' build.log | head -30
+            grep -q ' ksu_' out/System.map
+            grep -E ' ksu_' out/System.map | head -20
+            gzip -dc out/arch/arm64/boot/Image.gz | strings | grep -q '/data/adb/ksud'
+            gzip -dc out/arch/arm64/boot/Image.gz | strings | grep -q 'debug.c2.use_dmabufheaps'
+          else
+            ! grep -q 'drivers/kernelsu' build.log
+            ! grep -qE ' ksu_handle_|kernelsu' out/System.map
+          fi
 
       - name: Package AnyKernel3 zip
         run: |
           SHORT="$(git rev-parse --short HEAD)"
-          NAME="AquaKernel-4.14-everpal-${LABEL}-${SHORT}"
+          NAME="AquaKernel-${BRANCH_SLUG}-${VARIANT}${SUFFIX}-${SHORT}"
           cp -a .github/anykernel3 ak
           mkdir -p ak/ramdisk ak/modules/system/lib/modules ak/patch
           cp out/arch/arm64/boot/Image.gz ak/Image.gz
           SEL="SELinux normal"
           [ "$SELINUX_PERMISSIVE" = "true" ] && SEL="SELinux forced permissive"
-          sed -i "s|^kernel.string=.*|kernel.string=Everpal: Aqua Kernel, ColorOS 17 ${LABEL} (${SEL}, ${SHORT})|" ak/anykernel.sh
+          if [ "$VARIANT" = "bakasu" ]; then
+            sed -i "s|^kernel.string=.*|kernel.string=Everpal: Aqua Kernel + BakaSU, ColorOS 17 ${GITHUB_REF_NAME}${SUFFIX} (${SEL}, ${SHORT})|" ak/anykernel.sh
+          else
+            sed -i "s|^kernel.string=.*|kernel.string=Everpal: Aqua Kernel (unrooted), ColorOS 17 ${GITHUB_REF_NAME}${SUFFIX} (${SEL}, ${SHORT})|" ak/anykernel.sh
+          fi
+          grep '^kernel.string=' ak/anykernel.sh
           (cd ak && zip -q -r -X "../${NAME}.zip" .)
           unzip -tq "${NAME}.zip"
           unzip -Z1 "${NAME}.zip" | sort | head -30
@@ -100,7 +186,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: everpal-kernel-${{ inputs.label }}
+          name: everpal-kernel-${{ needs.prepare-matrix.outputs.branch_slug }}-${{ matrix.variant }}${{ needs.prepare-matrix.outputs.suffix }}
           path: |
             upload/*
             build.log

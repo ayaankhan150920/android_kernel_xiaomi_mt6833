@@ -1,0 +1,37 @@
+From dda61dc8c5d5f76d8ff306a4156edb159da301c5 Mon Sep 17 00:00:00 2001
+From: anasvhora284 <vhoraayaz8@gmail.com>
+Date: Thu, 31 Dec 2026 16:25:53 +0530
+Subject: [PATCH] ksud_integration: Select DMA-BUF heaps for Codec2 on Android
+ 17
+
+Systems with a libion that only returns errors crash in every process
+that uses a codec, because Codec2 prefers /dev/ion when it exists. Set
+debug.c2.use_dmabufheaps from the injected rc, so that no ROM or vendor
+file has to be changed. Only for SDK 37 and only when the kernel has the
+heaps, older systems keep using ION.
+---
+ kernel/runtime/ksud_integration.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
+index 8aefa2e3..f7b66173 100644
+--- a/kernel/runtime/ksud_integration.c
++++ b/kernel/runtime/ksud_integration.c
+@@ -73,6 +73,14 @@ static const char KERNEL_SU_RC[] =
+     "	exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " boot-completed\n"
+     "\n"
+ 
++#ifdef CONFIG_ION_DMA_HEAPS
++    // Android 17 systems may ship a libion which only returns errors. Let
++    // Codec2 use /dev/dma_heap, it would pick /dev/ion because that exists too.
++    "on init && property:ro.build.version.sdk=37\n"
++    "	setprop debug.c2.use_dmabufheaps 1\n"
++    "\n"
++#endif
++
+     "\n";
+ // clang-format on
+ 
+-- 
+2.43.0
+
