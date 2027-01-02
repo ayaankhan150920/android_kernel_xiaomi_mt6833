@@ -34,10 +34,9 @@
  * then, from the page allocator or from ION, has taken half a second on this
  * phone, which shows as a stall at the start of a recording. So set memory
  * aside when a 64-bit vpud opens the device, at boot, and build the buffers
- * from that. Small buffers (they would waste most of a chunk) and what does
- * not fit come from ION's camera heap, cached, which is where the 32-bit
- * vpud's library took its memory (ion_alloc_camera). vb2-dma-contig is the
- * last resort.
+ * from that. What does not fit comes from ION's camera heap, cached, which is
+ * where the 32-bit vpud's library took its memory (ion_alloc_camera).
+ * vb2-dma-contig is the last resort.
  */
 struct vcu_buf {
 	struct device *dev;
@@ -64,7 +63,7 @@ static void vcu_reserve_fill(void)
 	unsigned long want = ((unsigned long)reserve_mb << 20) / VCU_CHUNK_SIZE;
 	struct page *page;
 
-	/* Only a 64-bit vpud needs it, the 32-bit one does not fill it */
+	/* The 32-bit vpud gets its buffers from ION itself */
 	if (!want || is_compat_task())
 		return;
 
@@ -152,8 +151,7 @@ static int vcu_buf_from_reserve(struct vcu_buf *buf, unsigned long size)
 	unsigned int used, j;
 	int i, ret;
 
-	/* A small buffer would use up a whole chunk, ION gives it at once */
-	if (size < VCU_CHUNK_SIZE || n > READ_ONCE(vcu_chunks_total))
+	if (!n || n > READ_ONCE(vcu_chunks_total))
 		return -ENOSPC;
 
 	ret = sg_alloc_table(&buf->sgt, n, GFP_KERNEL);
@@ -169,8 +167,8 @@ static int vcu_buf_from_reserve(struct vcu_buf *buf, unsigned long size)
 	mutex_lock(&vcu_reserve_lock);
 	if (n > vcu_chunks_free) {
 		mutex_unlock(&vcu_reserve_lock);
-		pr_info_ratelimited("[VCU] set aside memory is full, %lu bytes from ION\n",
-				    size);
+		pr_info("[VCU] set aside memory is full, %lu bytes from ION\n",
+			size);
 		ret = -ENOSPC;
 		goto err_pages;
 	}
@@ -186,13 +184,9 @@ static int vcu_buf_from_reserve(struct vcu_buf *buf, unsigned long size)
 	}
 	mutex_unlock(&vcu_reserve_lock);
 
-	/*
-	 * The last video must not show through. Write the zeroes out of the
-	 * cache too, so a later uncached read cannot hit an old line.
-	 */
+	/* The last video must not show through. Mapping cleans the cache. */
 	for_each_sg(buf->sgt.sgl, sg, n, i) {
 		memset(page_address(sg_page(sg)), 0, VCU_CHUNK_SIZE);
-		__flush_dcache_area(page_address(sg_page(sg)), VCU_CHUNK_SIZE);
 		for (j = 0; j < (1U << VCU_CHUNK_ORDER); j++)
 			pages[(i << VCU_CHUNK_ORDER) + j] = sg_page(sg) + j;
 	}
