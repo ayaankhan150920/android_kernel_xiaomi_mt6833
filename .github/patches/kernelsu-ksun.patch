@@ -560,10 +560,10 @@ index 9c7ac7b..c42c5e6 100644
  		if (!tw)
 diff --git a/kernel/susfs_compat.c b/kernel/susfs_compat.c
 new file mode 100644
-index 0000000..ab7e596
+index 0000000..09ff98c
 --- /dev/null
 +++ b/kernel/susfs_compat.c
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,56 @@
 +#include <linux/cred.h>
 +#include <linux/fs.h>
 +#include <linux/jump_label.h>
@@ -589,6 +589,9 @@ index 0000000..ab7e596
 +{
 +	return ksu_is_allow_uid_for_current(uid);
 +}
++
++int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
++				 void *argv, void *envp, int *flags);
 +
 +int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
 +			void *envp, int *flags)
