@@ -75,6 +75,7 @@
  *******************************************************************************
  */
 #define AIS_ROAMING_CONNECTION_TRIAL_LIMIT  2
+#define AIS_USER_ROAM_SCAN_LIMIT            1
 #define AIS_JOIN_TIMEOUT                    7
 #define AIS_BTM_DISASSOC_IMMINENT_TIMEOUT   10 /* 10 sec */
 
@@ -1409,6 +1410,92 @@ uint8_t aisNeedTargetScan(IN struct ADAPTER *prAdapter, IN uint8_t ucBssIndex)
 	       (postponing && trial < AIS_ROAMING_CONNECTION_TRIAL_LIMIT);
 }
 
+/*----------------------------------------------------------------------------*/
+/*!
+ * @brief A roam that user space asked for could not be done. Associate with
+ *        the current AP again.
+ *
+ * The supplicant has already deleted its keys and is waiting for a new
+ * association with a new 4-way handshake. Reporting the old association as a
+ * new one makes it wait until it gives up and disconnects, so do a real
+ * reassociation, the same way as wlanoidSetConnect() does for the current
+ * BSSID. If that fails too, a disconnection is reported.
+ *
+ * @param[in] prAdapter   Pointer of ADAPTER_T
+ * @param[in] pucStage    What failed, for the log
+ * @param[in] ucBssIndex  AIS BSS index
+ *
+ * @return (none)
+ */
+/*----------------------------------------------------------------------------*/
+static void aisFsmUserRoamFailed(IN struct ADAPTER *prAdapter,
+	IN const char *pucStage, IN uint8_t ucBssIndex)
+{
+	struct AIS_FSM_INFO *prAisFsmInfo;
+	struct BSS_INFO *prAisBssInfo;
+	struct CONNECTION_SETTINGS *prConnSettings;
+	struct MSG_AIS_ABORT *prAisAbortMsg;
+	struct BSS_DESC *prBssDesc;
+	struct AIS_BLACKLIST_ITEM *prBlack = NULL;
+	uint8_t *pucTarget;
+
+	prAisFsmInfo = aisGetAisFsmInfo(prAdapter, ucBssIndex);
+	prAisBssInfo = aisGetAisBssInfo(prAdapter, ucBssIndex);
+	prConnSettings = aisGetConnSettings(prAdapter, ucBssIndex);
+
+	if (prConnSettings->eConnectionPolicy == CONNECT_BY_BSSID)
+		pucTarget = prConnSettings->aucBSSID;
+	else
+		pucTarget = prConnSettings->aucBSSIDHint;
+
+	prBssDesc = scanSearchBssDescByBssid(prAdapter, pucTarget);
+	if (prBssDesc)
+		prBlack = aisQueryBlackList(prAdapter, prBssDesc);
+
+	/* ERROR level, so that it is in every log */
+	DBGLOG(AIS, ERROR,
+		"[%d] roam to " MACSTR
+		" failed (%s), found=%d ch=%d rssi=%d black=%d deauth=%d fwk=%d, reassociate with "
+		MACSTR "\n",
+		ucBssIndex, MAC2STR(pucTarget), pucStage,
+		prBssDesc ? 1 : 0,
+		prBssDesc ? prBssDesc->ucChannelNum : 0,
+		prBssDesc ? RCPI_TO_dBm(prBssDesc->ucRCPI) : 0,
+		prBlack ? prBlack->ucCount : 0,
+		prBlack ? prBlack->fgDeauthLastTime : 0,
+		prBlack ? prBlack->fgIsInFWKBlacklist : 0,
+		MAC2STR(prAisBssInfo->aucBSSID));
+
+	prAisFsmInfo->ucConnTrialCount = 0;
+	prAisBssInfo->ucReasonOfDisconnect = DISCONNECT_REASON_CODE_RESERVED;
+	aisFsmRemoveRoamingRequest(prAdapter, ucBssIndex);
+
+	prAisAbortMsg = (struct MSG_AIS_ABORT *) cnmMemAlloc(prAdapter,
+			RAM_TYPE_MSG, sizeof(struct MSG_AIS_ABORT));
+	if (!prAisAbortMsg) {
+		/* the supplicant recovers by its authentication timeout */
+		DBGLOG(AIS, ERROR, "Can't trigger reassociation\n");
+		return;
+	}
+
+	/* Go back to the AP that we come from, on any channel */
+	COPY_MAC_ADDR(pucTarget, prAisBssInfo->aucBSSID);
+	prConnSettings->u4FreqInKHz = 0;
+
+	kalSetMediaStateIndicated(prAdapter->prGlueInfo,
+		MEDIA_STATE_TO_BE_INDICATED, ucBssIndex);
+
+	prAisAbortMsg->rMsgHdr.eMsgId = MID_OID_AIS_FSM_JOIN_REQ;
+	prAisAbortMsg->ucReasonOfDisconnect =
+		DISCONNECT_REASON_CODE_REASSOCIATION;
+	prAisAbortMsg->fgDelayIndication = TRUE;
+	prAisAbortMsg->ucBssIndex = ucBssIndex;
+
+	/* We are inside of the AIS FSM, so never handle this directly */
+	mboxSendMsg(prAdapter, MBOX_ID_0,
+		    (struct MSG_HDR *) prAisAbortMsg, MSG_SEND_METHOD_BUF);
+}
+
 enum ENUM_AIS_STATE aisSearchHandleBssDesc(IN struct ADAPTER *prAdapter,
 	struct BSS_DESC *prBssDesc, IN uint8_t ucBssIndex)
 {
@@ -1478,8 +1565,22 @@ enum ENUM_AIS_STATE aisSearchHandleBssDesc(IN struct ADAPTER *prAdapter,
 		}
 	} else {
 		/* 4 <3> We are under Roaming Condition. */
+#define BSS_DESC_BAD_CASE \
+	(!prBssDesc || ((prBssDesc->fgIsConnected & BIT(ucBssIndex)) && \
+	prConnSettings->eConnectionPolicy != CONNECT_BY_BSSID) || \
+	prBssDesc->eBSSType != BSS_TYPE_INFRASTRUCTURE)
+		u_int8_t fgUserRoam = prAisBssInfo->ucReasonOfDisconnect ==
+			DISCONNECT_REASON_CODE_ROAMING;
+
+		/* The supplicant gives up 10 seconds after its request and a
+		 * scan takes more than 3 seconds. Scan only once for the AP
+		 * that user space asked for, to have time to reassociate.
+		 */
 		if (prAisFsmInfo->ucConnTrialCount >
-		    AIS_ROAMING_CONNECTION_TRIAL_LIMIT) {
+		    AIS_ROAMING_CONNECTION_TRIAL_LIMIT ||
+		    (fgUserRoam && BSS_DESC_BAD_CASE &&
+		     prAisFsmInfo->ucConnTrialCount >=
+		     AIS_USER_ROAM_SCAN_LIMIT)) {
 #if CFG_SUPPORT_ROAMING
 			DBGLOG(AIS, STATE, "Roaming retry :%d fail!\n",
 			       prAisFsmInfo->ucConnTrialCount);
@@ -1490,24 +1591,15 @@ enum ENUM_AIS_STATE aisSearchHandleBssDesc(IN struct ADAPTER *prAdapter,
 			/* reset retry count */
 			prAisFsmInfo->ucConnTrialCount = 0;
 			/* connection triggered by supplicant,
-			 * must indicate the connection status
+			 * it is waiting for a new association
 			 */
-			if (prAisBssInfo->ucReasonOfDisconnect
-				== DISCONNECT_REASON_CODE_ROAMING) {
-				aisIndicationOfMediaStateToHost(
-					prAdapter,
-					MEDIA_STATE_CONNECTED,
-					FALSE,
+			if (fgUserRoam)
+				aisFsmUserRoamFailed(prAdapter, "no target",
 					ucBssIndex);
-			}
 
 			return AIS_STATE_NORMAL_TR;
 		}
 
-#define BSS_DESC_BAD_CASE \
-	(!prBssDesc || ((prBssDesc->fgIsConnected & BIT(ucBssIndex)) && \
-	prConnSettings->eConnectionPolicy != CONNECT_BY_BSSID) || \
-	prBssDesc->eBSSType != BSS_TYPE_INFRASTRUCTURE)
 		/* 4 <3.a> Following cases will go back to NORMAL_TR.
 		 * Precondition: not user space triggered roaming
 		 *
@@ -2820,12 +2912,25 @@ void aisFsmRunEventAbort(IN struct ADAPTER *prAdapter,
 				  &prAisFsmInfo->rSecModeChangeTimer);
 #endif
 		prAisBssInfo->ucReasonOfDisconnect = ucReasonOfDisconnect;
-		if (prAisFsmInfo->eCurrentState == AIS_STATE_NORMAL_TR) {
+		if (prAisFsmInfo->eCurrentState == AIS_STATE_NORMAL_TR ||
+		    (prAisFsmInfo->eCurrentState ==
+		     AIS_STATE_WAIT_FOR_NEXT_SCAN &&
+		     prAisBssInfo->eConnectionState ==
+		     MEDIA_STATE_CONNECTED)) {
 			/* 1. release channel */
 			aisFsmReleaseCh(prAdapter, ucBssIndex);
 			/* 2.1 stop join timeout timer */
 			cnmTimerStopTimer(prAdapter,
 					  &prAisFsmInfo->rJoinTimeoutTimer);
+			/* 2.2 do not wait for the next roaming retry */
+			cnmTimerStopTimer(prAdapter,
+					  &prAisFsmInfo->rBGScanTimer);
+			/* 2.3 do not count the trials of an earlier roam */
+			prAisFsmInfo->ucConnTrialCount = 0;
+#if CFG_SELECT_BSS_BASE_ON_MULTI_PARAM
+			/* 2.4 user space may know the target from a new scan */
+			scanGetCurrentEssChnlList(prAdapter, ucBssIndex);
+#endif
 			aisFsmSteps(prAdapter, AIS_STATE_SEARCH, ucBssIndex);
 		} else {
 			aisFsmRemoveRoamingRequest(prAdapter, ucBssIndex);
@@ -3251,6 +3356,14 @@ uint8_t aisHandleJoinFailure(IN struct ADAPTER *prAdapter,
 		if (!prAisFsmInfo->prTargetBssDesc)
 			DBGLOG(AIS, ERROR,
 			       "Can't retrieve target bss descriptor\n");
+
+		if (prAisBssInfo->eConnectionState == MEDIA_STATE_CONNECTED &&
+		    prAisBssInfo->ucReasonOfDisconnect ==
+		    DISCONNECT_REASON_CODE_ROAMING) {
+			aisFsmUserRoamFailed(prAdapter, "join failure",
+				ucBssIndex);
+			eNextState = AIS_STATE_NORMAL_TR;
+		}
 	} else if (prAisFsmInfo->rJoinReqTime != 0 &&
 		CHECK_FOR_TIMEOUT(rCurrentTime, prAisFsmInfo->rJoinReqTime,
 		SEC_TO_SYSTIME(AIS_JOIN_TIMEOUT))) {
@@ -3955,13 +4068,14 @@ aisIndicationOfMediaStateToHost(IN struct ADAPTER *prAdapter,
 
 		/* The roam that user space asked for has been reported. Do not
 		 * let its reason leak into later driver roams: when one of
-		 * those fails, aisSearchHandleBssDesc() would report a new
-		 * connection to the current AP and the supplicant would wait
-		 * for a 4-way handshake that never comes.
+		 * those fails, we would reassociate with the current AP
+		 * although the link is fine.
 		 */
 		if (eConnectionState == MEDIA_STATE_CONNECTED &&
-		    prAisBssInfo->ucReasonOfDisconnect ==
-		    DISCONNECT_REASON_CODE_ROAMING)
+		    (prAisBssInfo->ucReasonOfDisconnect ==
+		     DISCONNECT_REASON_CODE_ROAMING ||
+		     prAisBssInfo->ucReasonOfDisconnect ==
+		     DISCONNECT_REASON_CODE_REASSOCIATION))
 			prAisBssInfo->ucReasonOfDisconnect =
 				DISCONNECT_REASON_CODE_RESERVED;
 
@@ -4851,7 +4965,17 @@ void aisFsmRunEventJoinTimeout(IN struct ADAPTER *prAdapter,
 		aisAddBlacklist(prAdapter, prAisFsmInfo->prTargetBssDesc);
 		prAisFsmInfo->prTargetBssDesc->ucJoinFailureCount++;
 
-		if (prAisFsmInfo->prTargetBssDesc->ucJoinFailureCount <
+		if (prAisBssInfo->eConnectionState == MEDIA_STATE_CONNECTED &&
+		    prAisBssInfo->ucReasonOfDisconnect ==
+		    DISCONNECT_REASON_CODE_ROAMING) {
+			/* 3.0 user space is waiting for this roam */
+			if (prAisBssInfo->prStaRecOfAP)
+				prAisBssInfo->prStaRecOfAP->fgIsTxAllowed =
+					TRUE;
+			aisFsmUserRoamFailed(prAdapter, "join timeout",
+				ucBssIndex);
+			eNextState = AIS_STATE_NORMAL_TR;
+		} else if (prAisFsmInfo->prTargetBssDesc->ucJoinFailureCount <
 		    JOIN_MAX_RETRY_FAILURE_COUNT) {
 			/* 3.1 Retreat to AIS_STATE_SEARCH state for next try */
 			eNextState = AIS_STATE_SEARCH;
