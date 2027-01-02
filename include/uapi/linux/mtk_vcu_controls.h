@@ -17,12 +17,7 @@
 #ifndef __UAPI_MTK_VCU_CONTROLS_H__
 #define __UAPI_MTK_VCU_CONTROLS_H__
 
-#include <linux/types.h>
-#ifdef __KERNEL__
-#include <linux/compat.h>
-#endif
-
-#define SHARE_BUF_SIZE 64
+#define SHARE_BUF_SIZE 80
 #define LOG_INFO_SIZE 1024
 #define VCODEC_CMDQ_CMD_MAX           (2048)
 
@@ -103,10 +98,6 @@ struct gce_obj {
 	u64	gce_handle;
 	u32	flush_order;
 	u32	codec_type;
-};
-
-struct disp_iova_obj {
-	u32	mapped_iova;
 };
 
 enum gce_cmd_id {
@@ -205,20 +196,8 @@ enum gce_event_id {
 #define VCU_GCE_WAIT_CALLBACK _IOW('v', 9, struct gce_obj)
 #define VCU_GET_OBJECT		_IOWR('v', 10, struct share_obj)
 #define VCU_GET_LOG_OBJECT	_IOW('v', 11, struct log_test_nofuse)
-#define VCU_SET_LOG_OBJECT	_IOW('v', 12, struct log_test_nofuse)
-#define VCU_GET_LOG_OBJECT_V419	_IOW('v', 11, char[LOG_INFO_SIZE])
-#define VCU_SET_LOG_OBJECT_V419	_IOW('v', 12, char[LOG_INFO_SIZE])
+#define VCU_SET_LOG_OBJECT	_IOW('v', 12, struct log_test)
 #define VCU_SET_MMAP_TYPE	_IOW('v', 13, struct map_obj)
-#define VCU_GET_DISP_MAPPED_IOVA	_IOWR('v', 14, struct disp_iova_obj)
-#define VCU_CLEAR_DISP_MAPPED_IOVA	_IOW('v', 15, struct disp_iova_obj)
-#define VCU_GET_DISP_WDMA_Y_ADDR	_IOWR('v', 16, struct disp_iova_obj)
-#define VCU_UBE_MVA_ALLOCATION	_IOWR('v', 17, struct mem_obj)
-#define VCU_UBE_MVA_FREE	_IOWR('v', 18, struct mem_obj)
-#define VCU_SECURE_HANDLE_ALLOCATION	_IOWR('v', 19, struct mem_obj)
-#define VCU_SECURE_HANDLE_FREE	_IOWR('v', 20, struct mem_obj)
-#define VCU_SECURE_BUFFER_ALLOCATION	_IOWR('v', 21, struct mem_obj)
-#define VCU_SECURE_BUFFER_FREE	_IOWR('v', 22, struct mem_obj)
-#define VCU_GET_SEC_HANDLE	_IOWR('v', 23, struct sec_handle_obj)
 
 #define COMPAT_VCU_SET_OBJECT		_IOW('v', 0, struct share_obj)
 #define COMPAT_VCU_MVA_ALLOCATION	_IOWR('v', 1, struct compat_mem_obj)
@@ -229,12 +208,6 @@ enum gce_event_id {
 #define COMPAT_VCU_PA_ALLOCATION	_IOWR('v', 6, struct compat_mem_obj)
 #define COMPAT_VCU_PA_FREE		_IOWR('v', 7, struct compat_mem_obj)
 #define COMPAT_VCU_SET_MMAP_TYPE	_IOW('v', 13, struct map_obj)
-#define COMPAT_VCU_UBE_MVA_ALLOCATION	_IOWR('v', 17, struct compat_mem_obj)
-#define COMPAT_VCU_UBE_MVA_FREE	_IOWR('v', 18, struct compat_mem_obj)
-#define COMPAT_VCU_SECURE_HANDLE_ALLOCATION	_IOWR('v', 19, struct mem_obj)
-#define COMPAT_VCU_SECURE_HANDLE_FREE	_IOWR('v', 20, struct mem_obj)
-#define COMPAT_VCU_SECURE_BUFFER_ALLOCATION	_IOWR('v', 21, struct mem_obj)
-#define COMPAT_VCU_SECURE_BUFFER_FREE	_IOWR('v', 22, struct mem_obj)
 
 #if IS_ENABLED(CONFIG_COMPAT)
 struct compat_mem_obj {
@@ -260,23 +233,7 @@ struct share_obj {
 };
 
 struct log_test_nofuse {
-	int type; /* 0: set log from ks to us; 1: get log from us to ks */
 	char log_info[LOG_INFO_SIZE];
-};
-
-/**
- * struct sec_handle_obj - sec handle allocated in kernel
- *
- * @fd:	fd of buffer, IN
- * @iova:	iova of buffer, sec_handle, OUT
- * @len:	buffer length
- * @is_sec:	1 if secure buffer, 0 otherwise
- */
-struct sec_handle_obj {
-	u32 fd;
-	u64 iova;
-	u32 len;
-	int is_sec;
 };
 
 #endif

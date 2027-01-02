@@ -55,36 +55,6 @@ enum mtk_instance_type {
 	MTK_INST_ENCODER                = 1,
 };
 
-enum mtk_codec_type {
-	VDEC_VENC_UNKNOWN = 0,
-	VDEC_H264,
-	VDEC_H265,
-	VDEC_HEIF,
-	VDEC_VP8,
-	VDEC_VP9,
-	VDEC_MPEG4,
-	VDEC_H263,
-	VDEC_MPEG12,
-	VDEC_WMV,
-	VDEC_RV30,
-	VDEC_RV40,
-	VDEC_AV1,
-	VENC_H264,
-	VENC_H265,
-	VENC_HEIF,
-	VENC_VP8,
-	VENC_MPEG4,
-	VENC_HYBRID_H264,
-	VENC_H263,
-	VDEC_VENC_MAX
-};
-
-enum mtk_input_driven_mode {
-	NON_INPUT_DRIVEN = 0,
-	INPUT_DRIVEN_CB_FRM = 1,
-	INPUT_DRIVEN_PUT_FRM = 2,
-};
-
 /**
  * enum mtk_instance_state - The state of an MTK Vcodec instance.
  * @MTK_STATE_FREE - default state when instance is created
@@ -425,8 +395,6 @@ struct mtk_vcodec_ctx {
 	struct v4l2_m2m_ctx *m2m_ctx;
 	struct mtk_q_data q_data[2];
 	int id;
-	void *bs_ids[VB2_MAX_FRAME + 1];
-	void *fb_ids[VB2_MAX_FRAME + 1];
 	enum mtk_instance_state state;
 	enum mtk_dec_param dec_param_change;
 	struct mtk_dec_params dec_params;
@@ -459,7 +427,6 @@ struct mtk_vcodec_ctx {
 	struct vb2_buffer *pend_src_buf;
 	wait_queue_head_t fm_wq;
 	int input_driven;
-	bool output_async;
 	/* for user lock HW case release check */
 	struct mutex hw_status;
 	int hw_locked[MTK_VDEC_HW_NUM];
@@ -525,8 +492,6 @@ struct mtk_vcodec_dev {
 	struct platform_device *plat_dev;
 	struct platform_device *vcu_plat_dev;
 	struct list_head ctx_list;
-	struct list_head vcu_list;
-	struct mutex vcu_mutex;
 	spinlock_t irqlock;
 	struct mtk_vcodec_ctx *curr_dec_ctx[MTK_VDEC_HW_NUM];
 	struct mtk_vcodec_ctx *curr_enc_ctx[MTK_VENC_HW_NUM];
@@ -534,7 +499,6 @@ struct mtk_vcodec_dev {
 	void __iomem *enc_reg_base[NUM_MAX_VENC_REG_BASE];
 
 	bool dec_is_power_on[MTK_VDEC_HW_NUM];
-	unsigned int dec_ao_pw_cnt;
 	spinlock_t dec_power_lock[MTK_VDEC_HW_NUM];
 
 	unsigned long id_counter;
@@ -567,50 +531,6 @@ struct mtk_vcodec_dev {
 	int enc_cnt;
 	enum venc_lock enc_hw_locked[MTK_VENC_HW_NUM];
 };
-
-static inline u64 mtk_vcodec_buf_to_id(void **ids, unsigned int index,
-	void *buf)
-{
-	if (buf == NULL || index >= VB2_MAX_FRAME)
-		return 0;
-	WRITE_ONCE(ids[index + 1], buf);
-	return index + 1;
-}
-
-static inline void *mtk_vcodec_id_to_buf(void **ids, u64 id)
-{
-	return (id != 0 && id <= VB2_MAX_FRAME) ? READ_ONCE(ids[id]) : NULL;
-}
-
-static inline void mtk_vcodec_forget_id(void **ids, struct vb2_buffer *vb)
-{
-	if (!vb2_is_streaming(vb->vb2_queue) && vb->index < VB2_MAX_FRAME)
-		WRITE_ONCE(ids[vb->index + 1], NULL);
-}
-
-static inline bool mtk_vcodec_vcu_link(struct mtk_vcodec_dev *dev,
-	struct list_head *entry)
-{
-	bool added;
-
-	mutex_lock(&dev->vcu_mutex);
-	added = entry->next == NULL;
-	if (added)
-		list_add(entry, &dev->vcu_list);
-	mutex_unlock(&dev->vcu_mutex);
-	return added;
-}
-
-static inline void mtk_vcodec_vcu_unlink(struct mtk_vcodec_dev *dev,
-	struct list_head *entry)
-{
-	mutex_lock(&dev->vcu_mutex);
-	if (entry->next != NULL) {
-		list_del(entry);
-		entry->next = NULL;
-	}
-	mutex_unlock(&dev->vcu_mutex);
-}
 
 static inline struct mtk_vcodec_ctx *fh_to_ctx(struct v4l2_fh *fh)
 {

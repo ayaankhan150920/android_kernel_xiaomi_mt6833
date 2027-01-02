@@ -71,8 +71,6 @@ struct venc_done_result {
 	__u32 is_key_frm;
 	unsigned long bs_va;
 	unsigned long frm_va;
-	__s32 is_last_slc;
-	__u32 flags;
 };
 
 /*

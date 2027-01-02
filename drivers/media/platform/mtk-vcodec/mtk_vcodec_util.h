@@ -49,11 +49,6 @@ enum mtk_vcodec_flags {
 	REF_FREED = 1 << 3
 };
 
-enum mtk_put_buffer_type {
-	PUT_BUFFER_WORKER = -1,
-	PUT_BUFFER_CALLBACK = 0,
-};
-
 struct mtk_vcodec_ctx;
 struct mtk_vcodec_dev;
 

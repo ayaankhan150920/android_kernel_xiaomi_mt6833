@@ -61,9 +61,7 @@ static int fops_vcodec_open(struct file *file)
 	 * used for logging.
 	 */
 	ctx->enc_flush_buf = mtk_buf;
-	if ((int)(++dev->id_counter) <= 0)
-		dev->id_counter = 1;
-	ctx->id = dev->id_counter;
+	ctx->id = dev->id_counter++;
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
 	file->private_data = &ctx->fh;
 	v4l2_fh_add(&ctx->fh);
@@ -258,8 +256,6 @@ static int mtk_vcodec_enc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	INIT_LIST_HEAD(&dev->ctx_list);
-	INIT_LIST_HEAD(&dev->vcu_list);
-	mutex_init(&dev->vcu_mutex);
 	dev->plat_dev = pdev;
 
 	dev->vcu_plat_dev = vcu_get_plat_device(dev->plat_dev);

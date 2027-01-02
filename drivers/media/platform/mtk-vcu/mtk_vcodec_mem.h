@@ -74,7 +74,6 @@ struct vcu_pa_pages {
  * @mem_ops:    the file operation of memory allocated
  * @bufs:       store the information of allocated buffers
  * @map_buf_pa: store map pa and it's flag
- * @map_buf_type: type of mmap (0: none, 1: MM, 2: MM_CACHEABLE, 3: PA)
  */
 struct mtk_vcu_queue {
 	void *vcu;
@@ -86,7 +85,6 @@ struct mtk_vcu_queue {
 	struct mtk_vcu_mem bufs[CODEC_MAX_BUFFER];
 	uint64_t map_buf_pa;
 	struct vcu_pa_pages pa_pages;
-	uint32_t map_buf_type;
 };
 
 /**

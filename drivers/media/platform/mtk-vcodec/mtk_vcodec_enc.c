@@ -164,14 +164,11 @@ void mtk_enc_put_buf(struct mtk_vcodec_ctx *ctx)
 			dst_vb2_v4l2->sequence = src_vb2_v4l2->sequence;
 			dst_buf = &dst_vb2_v4l2->vb2_buf;
 			dst_buf->planes[0].bytesused = rResult.bs_size;
-			if (rResult.is_last_slc == 1)
-				v4l2_m2m_buf_done(src_vb2_v4l2, VB2_BUF_STATE_DONE);
-			else
-				mtk_v4l2_debug(1, "cur slice is not last slice");
+			v4l2_m2m_buf_done(src_vb2_v4l2, VB2_BUF_STATE_DONE);
 			v4l2_m2m_buf_done(dst_vb2_v4l2, VB2_BUF_STATE_DONE);
 
-			mtk_v4l2_debug(1, "venc_if_encode bs size=%d is_last_slc=%d",
-				rResult.bs_size, rResult.is_last_slc);
+			mtk_v4l2_debug(1, "venc_if_encode bs size=%d",
+				rResult.bs_size);
 		} else if (src_vb2_v4l2 == NULL && dst_vb2_v4l2 != NULL) {
 			dst_buf = &dst_vb2_v4l2->vb2_buf;
 			dst_buf->planes[0].bytesused = rResult.bs_size;
@@ -430,7 +427,7 @@ static int vidioc_venc_s_ctrl(struct v4l2_ctrl *ctrl)
 			"V4L2_CID_MPEG_MTK_COLOR_DESC: 0x%x",
 			ctrl->val);
 		memcpy(&p->color_desc, ctrl->p_new.p_u32,
-			MTK_COLOR_DESC_USER_SIZE);
+		sizeof(struct mtk_color_desc));
 		ctx->param_change |= MTK_ENCODE_PARAM_COLOR_DESC;
 		break;
 	case V4L2_CID_MPEG_MTK_MAX_WIDTH:
@@ -1964,21 +1961,10 @@ static void vb2ops_venc_stop_streaming(struct vb2_queue *q)
 	}
 }
 
-static void vb2ops_venc_buf_cleanup(struct vb2_buffer *vb)
-{
-	struct mtk_vcodec_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
-
-	if (vb->vb2_queue->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
-		mtk_vcodec_forget_id(ctx->fb_ids, vb);
-	else
-		mtk_vcodec_forget_id(ctx->bs_ids, vb);
-}
-
 static const struct vb2_ops mtk_venc_vb2_ops = {
 	.queue_setup            = vb2ops_venc_queue_setup,
 	.buf_prepare            = vb2ops_venc_buf_prepare,
 	.buf_queue              = vb2ops_venc_buf_queue,
-	.buf_cleanup            = vb2ops_venc_buf_cleanup,
 	.wait_prepare           = vb2_ops_wait_prepare,
 	.wait_finish            = vb2_ops_wait_finish,
 	.buf_finish             = vb2ops_venc_buf_finish,
@@ -2749,7 +2735,7 @@ static const struct v4l2_ctrl_config mtk_enc_color_desc_ctrl = {
 	.max = 0xffffffff,
 	.step = 1,
 	.def = 0,
-	.dims = { MTK_COLOR_DESC_USER_SIZE / sizeof(u32) }
+	.dims = { sizeof(struct mtk_color_desc)/sizeof(u32) }
 };
 
 int mtk_vcodec_enc_ctrls_setup(struct mtk_vcodec_ctx *ctx)

@@ -120,23 +120,13 @@
 #define MAP_SHMEM_MM_END        (MAP_SHMEM_MM_BASE + MAP_SHMEM_MM_RANGE)
 #define MAP_SHMEM_MM_CACHEABLE_END (MAP_SHMEM_MM_CACHEABLE_BASE \
 + MAP_SHMEM_MM_RANGE)
-#define MAP_SHMEM_MM_BASE_66            0x2000000000UL
-#define MAP_SHMEM_MM_CACHEABLE_BASE_66  0x4000000000UL
-#define MAP_SHMEM_PA_BASE_66            0x8000000000UL
-
-#define MAP_TYPE_NONE			0
-#define MAP_TYPE_SHMEM_MM		1
-#define MAP_TYPE_SHMEM_MM_CACHEABLE	2
-#define MAP_TYPE_SHMEM_MM_PA		3
 
 struct mtk_vcu *vcu_ptr;
 static char *vcodec_param_string = "";
 
 inline unsigned int ipi_id_to_inst_id(int id)
 {
-	if (id == IPI_VDEC_RESOURCE)
-		return VCU_RESOURCE;
-
+	/* Assume VENC uses instance 1 and others use 0. */
 	if (id < IPI_VENC_COMMON && id >= IPI_VCU_INIT)
 		return VCU_VDEC;
 	else
@@ -325,9 +315,6 @@ struct mtk_vcu {
 	struct log_test_nofuse *vdec_log_info;
 	wait_queue_head_t vdec_log_get_wq;
 	atomic_t vdec_log_got;
-	wait_queue_head_t vdec_log_set_wq;
-	atomic_t vdec_log_set;
-	struct mutex log_lock;
 	struct cmdq_base *clt_base;
 	struct cmdq_client *clt_vdec[GCE_THNUM_MAX];
 	struct cmdq_client *clt_venc[GCE_THNUM_MAX];
@@ -458,7 +445,7 @@ int vcu_ipi_send(struct platform_device *pdev,
 
 	if (vcu_ptr->abort || ret == 0) {
 		dev_info(&pdev->dev, "vcu ipi %d ack time out !%d", id, ret);
-		if (!vcu_ptr->abort && vcud_task) {
+		if (!vcu_ptr->abort) {
 			task_lock(vcud_task);
 			send_sig(SIGTERM, vcud_task, 0);
 			send_sig(SIGKILL, vcud_task, 0);
@@ -565,55 +552,6 @@ static int vcu_log_get(struct mtk_vcu *vcu, unsigned long arg)
 	atomic_set(&vcu->vdec_log_got, 0);
 
 	return ret;
-}
-
-static int vcu_log_set(struct mtk_vcu *vcu, unsigned long arg)
-{
-	int ret;
-	unsigned char *user_data_addr = NULL;
-
-	user_data_addr = (unsigned char *)arg;
-
-	ret = (long)copy_from_user(vcu->vdec_log_info, user_data_addr,
-				   (unsigned long)sizeof(struct log_test_nofuse));
-	if (ret != 0) {
-		pr_info("[VCU] %s(%d) Copy data from user failed!\n",
-			__func__, __LINE__);
-		return -EINVAL;
-	}
-
-	atomic_set(&vcu->vdec_log_set, 1);
-	wake_up(&vcu->vdec_log_set_wq);
-
-	return ret;
-}
-
-static int vcu_log_get_v419(struct mtk_vcu *vcu, unsigned long arg)
-{
-	struct log_test_nofuse *log = vcu->vdec_log_info;
-	int ret;
-
-	ret = wait_event_freezable(vcu->vdec_log_get_wq,
-				   atomic_read(&vcu->vdec_log_got));
-	if (ret != 0)
-		return ret;
-	if (copy_to_user((void __user *)arg, log->log_info, LOG_INFO_SIZE))
-		ret = -EINVAL;
-	atomic_set(&vcu->vdec_log_got, 0);
-
-	return ret;
-}
-
-static int vcu_log_set_v419(struct mtk_vcu *vcu, unsigned long arg)
-{
-	struct log_test_nofuse *log = vcu->vdec_log_info;
-
-	if (copy_from_user(log->log_info, (void __user *)arg, LOG_INFO_SIZE))
-		return -EINVAL;
-	atomic_set(&vcu->vdec_log_set, 1);
-	wake_up(&vcu->vdec_log_set_wq);
-
-	return 0;
 }
 
 
@@ -1231,7 +1169,7 @@ void *vcu_mapping_dm_addr(struct platform_device *pdev,
 	d_va_start = (uintptr_t)VCU_DMEM0_VIRT(vcu);
 	d_off = d_vma - VCU_DMEM0_VMA(vcu);
 
-	if (dtcm_dmem_addr == 0UL || d_off >= VCU_DMEM0_LEN(vcu)) {
+	if (dtcm_dmem_addr == 0UL || d_off > VCU_DMEM0_LEN(vcu)) {
 		dev_info(&pdev->dev, "[VCU] %s: Invalid vma 0x%lx len %lx\n",
 			__func__, dtcm_dmem_addr, VCU_DMEM0_LEN(vcu));
 		return NULL;
@@ -1262,12 +1200,6 @@ struct platform_device *vcu_get_plat_device(struct platform_device *pdev)
 	vcu_pdev = of_find_device_by_node(vcu_node);
 	if (WARN_ON(vcu_pdev == NULL) == true) {
 		dev_err(dev, "[VCU] vcu pdev failed\n");
-		of_node_put(vcu_node);
-		return NULL;
-	}
-
-	if (READ_ONCE(vcu_pdev->dev.links.status) != DL_DEV_DRIVER_BOUND) {
-		put_device(&vcu_pdev->dev);
 		of_node_put(vcu_node);
 		return NULL;
 	}
@@ -1408,10 +1340,8 @@ void vcu_get_task(struct task_struct **task, struct files_struct **f,
 		files = NULL;
 	}
 
-	if (task)
-		*task = vcud_task;
-	if (f)
-		*f = files;
+	*task = vcud_task;
+	*f = files;
 }
 EXPORT_SYMBOL_GPL(vcu_get_task);
 
@@ -1423,12 +1353,6 @@ static int vcu_ipi_handler(struct mtk_vcu *vcu, struct share_obj *rcv_obj)
 	unsigned int i = 0;
 
 	i = ipi_id_to_inst_id(rcv_obj->id);
-
-	if (vcu->abort) {
-		pr_info("[VCU] aborted not handled: %s %d %d: ipi %d\n",
-			current->comm, current->tgid, current->pid, rcv_obj->id);
-		return -1;
-	}
 
 	if (rcv_obj->id < (int)IPI_MAX &&
 	    ipi_desc[rcv_obj->id].handler != NULL) {
@@ -1455,9 +1379,6 @@ static int vcu_ipi_init(struct mtk_vcu *vcu)
 	mutex_init(&vcu->vcu_gce_mutex[VCU_VENC]);
 	mutex_init(&vcu->ctx_ipi_binding[VCU_VDEC]);
 	mutex_init(&vcu->ctx_ipi_binding[VCU_VENC]);
-	mutex_init(&vcu->vcu_mutex[VCU_RESOURCE]);
-	mutex_init(&vcu->vcu_gce_mutex[VCU_RESOURCE]);
-	mutex_init(&vcu->ctx_ipi_binding[VCU_RESOURCE]);
 	mutex_init(&vcu->vcu_share);
 	mutex_init(&vpud_file_mutex);
 
@@ -1517,9 +1438,8 @@ static int vcu_init_ipi_handler(void *data, unsigned int len, void *priv)
 
 		atomic_set(&vcu->vdec_log_got, 1);
 		wake_up(&vcu->vdec_log_get_wq);
-		vcu_get_file_lock();
-		vcu_get_task(NULL, NULL, 1);
-		vcu_put_file_lock();
+		vcud_task = NULL;
+		files = NULL;
 
 		dev_info(vcu->dev, "[VCU] vpud killing\n");
 
@@ -1547,19 +1467,9 @@ static int mtk_vcu_open(struct inode *inode, struct file *file)
 		vcuid = 2;
 	else if (strcmp(current->comm, "mdpd") == 0)
 		vcuid = 1;
-	else if (strcmp(current->comm, "vpud") == 0 ||
-		 strcmp(current->comm, "v3avpud") == 0 ||
-		 strcmp(current->comm, "v3avpud-64b") == 0) {
-		vcu_get_file_lock();
-		if (vcud_task &&
-		    (current->tgid != vcud_task->tgid ||
-		     current->group_leader != vcud_task->group_leader)) {
-			vcu_put_file_lock();
-			return -EACCES;
-		}
-		vcud_task = current->group_leader;
+	else if (strcmp(current->comm, "vpud") == 0) {
+		vcud_task = current;
 		files = vcud_task->files;
-		vcu_put_file_lock();
 		vcuid = 0;
 	} else if (strcmp(current->comm, "vdec_srv") == 0 ||
 		strcmp(current->comm, "venc_srv") == 0) {
@@ -1584,8 +1494,8 @@ static int mtk_vcu_open(struct inode *inode, struct file *file)
 	vcu_ptr->abort = false;
 	vcu_ptr->vpud_is_going_down = 0;
 
-	pr_info("[VCU] %s name: %s pid %d tgid %d open_cnt %d\n", __func__,
-		current->comm, current->pid, current->tgid, vcu_ptr->open_cnt);
+	pr_info("[VCU] %s name: %s pid %d open_cnt %d\n", __func__,
+		current->comm, current->tgid, vcu_ptr->open_cnt);
 
 	return 0;
 }
@@ -1731,66 +1641,6 @@ static int mtk_vcu_mmap(struct file *file, struct vm_area_struct *vma)
 		return -EINVAL;
 	}
 
-	/* Handle raw IOVA mmap when VCU_SET_MMAP_TYPE selects an MM type */
-	if (vcu_queue->map_buf_type == MAP_TYPE_SHMEM_MM ||
-	    vcu_queue->map_buf_type == MAP_TYPE_SHMEM_MM_CACHEABLE) {
-		if (pa_start >= MAP_SHMEM_MM_RANGE ||
-		    length > MAP_SHMEM_MM_RANGE - pa_start) {
-			dev_info(vcu_dev->dev, "[VCU] bad iova 0x%lx len 0x%lx\n",
-				 pa_start, length);
-			return -EINVAL;
-		}
-		mem_buff_data.iova = (vcu_ptr->iommu_padding) ?
-			(pa_start | 0x100000000UL) : pa_start;
-		mem_buff_data.len = length;
-		src_vb = NULL;
-		dst_vb = NULL;
-		if (strcmp(current->comm, "vdec_srv") == 0) {
-			src_vb = vcu_dev->curr_src_vb[VCU_VDEC];
-			dst_vb = vcu_dev->curr_dst_vb[VCU_VDEC];
-		} else if (strcmp(current->comm, "venc_srv") == 0) {
-			src_vb = vcu_dev->curr_src_vb[VCU_VENC];
-			dst_vb = vcu_dev->curr_dst_vb[VCU_VENC];
-		}
-
-		ret = mtk_vcu_set_buffer(vcu_queue, &mem_buff_data,
-					 src_vb, dst_vb);
-		if (!IS_ERR_OR_NULL(ret)) {
-			vma->vm_ops = &mtk_vcu_buf_vm_ops;
-			vma->vm_private_data = ret;
-			vma->vm_file = file;
-		}
-#ifdef CONFIG_MTK_IOMMU_V2
-		while (length > 0) {
-			vma->vm_pgoff = iommu_iova_to_phys(vcu_dev->io_domain,
-				(vcu_ptr->iommu_padding) ?
-				((pa_start + pos) | 0x100000000UL) :
-				(pa_start + pos));
-			if (vma->vm_pgoff == 0) {
-				dev_info(vcu_dev->dev, "[VCU] iommu_iova_to_phys fail\n");
-				return -EINVAL;
-			}
-			vma->vm_pgoff >>= PAGE_SHIFT;
-			if (vcu_queue->map_buf_type == MAP_TYPE_SHMEM_MM)
-				vma->vm_page_prot =
-					pgprot_writecombine(vma->vm_page_prot);
-			if (remap_pfn_range(vma, start, vma->vm_pgoff,
-					    PAGE_SIZE, vma->vm_page_prot) != 0)
-				return -EAGAIN;
-
-			start += PAGE_SIZE;
-			pos += PAGE_SIZE;
-			if (length > PAGE_SIZE)
-				length -= PAGE_SIZE;
-			else
-				length = 0;
-		}
-		return 0;
-#else
-		return -EINVAL;
-#endif
-	}
-
 	/*only vcud need this case*/
 	if (pa_start < MAP_PA_BASE_1GB) {
 		if (vcu_check_reg_base(vcu_dev, pa_start, length) == 0) {
@@ -1813,15 +1663,9 @@ static int mtk_vcu_mmap(struct file *file, struct vm_area_struct *vma)
 		goto valid_map;
 	}
 
-	if ((pa_start_base >= MAP_SHMEM_MM_BASE &&
-	     pa_start_base < MAP_SHMEM_PA_BASE) ||
-	    (pa_start_base >= MAP_SHMEM_MM_BASE_66 &&
-	     pa_start_base < MAP_SHMEM_PA_BASE_66)) {
-		if (pa_start_base >= MAP_SHMEM_MM_CACHEABLE_BASE_66)
-			pa_start -= MAP_SHMEM_MM_CACHEABLE_BASE_66;
-		else if (pa_start_base >= MAP_SHMEM_MM_BASE_66)
-			pa_start -= MAP_SHMEM_MM_BASE_66;
-		else if (pa_start_base >= MAP_SHMEM_MM_CACHEABLE_BASE)
+	if (pa_start_base >= MAP_SHMEM_MM_BASE &&
+		pa_start_base < MAP_SHMEM_PA_BASE) {
+		if (pa_start_base >= MAP_SHMEM_MM_CACHEABLE_BASE)
 			pa_start -= MAP_SHMEM_MM_CACHEABLE_BASE;
 		else
 			pa_start -= MAP_SHMEM_MM_BASE;
@@ -1862,7 +1706,7 @@ static int mtk_vcu_mmap(struct file *file, struct vm_area_struct *vma)
 					pgprot_writecombine(vma->vm_page_prot);
 			}
 			if (remap_pfn_range(vma, start, vma->vm_pgoff,
-				PAGE_SIZE, vma->vm_page_prot) != 0)
+				PAGE_SIZE, vma->vm_page_prot) == true)
 				return -EAGAIN;
 
 			start += PAGE_SIZE;
@@ -1890,24 +1734,6 @@ valid_map:
 			    vma->vm_page_prot) != 0)
 		return -EAGAIN;
 
-	return 0;
-}
-
-static long mtk_vcu_set_mmap_type(struct mtk_vcu_queue *vcu_queue,
-				unsigned long arg)
-{
-	struct map_obj mem_map_data;
-
-	if (copy_from_user(&mem_map_data, (void __user *)arg,
-			   sizeof(struct map_obj)) != 0UL) {
-		pr_info("[VCU] %s(%d) Copy data from user failed!\n",
-			__func__, __LINE__);
-		return -EINVAL;
-	}
-	if (mem_map_data.map_type > MAP_TYPE_SHMEM_MM_PA)
-		return -EINVAL;
-	vcu_queue->map_buf_type = mem_map_data.map_type;
-	vcu_dbg_log("[VCU] set map_buf_type: %d\n", vcu_queue->map_buf_type);
 	return 0;
 }
 
@@ -1951,18 +1777,6 @@ static long mtk_vcu_unlocked_ioctl(struct file *file, unsigned int cmd,
 		break;
 	case VCU_GET_LOG_OBJECT:
 		ret = vcu_log_get(vcu_dev, arg);
-		break;
-	case VCU_SET_LOG_OBJECT:
-		ret = vcu_log_set(vcu_dev, arg);
-		break;
-	case VCU_GET_LOG_OBJECT_V419:
-		ret = vcu_log_get_v419(vcu_dev, arg);
-		break;
-	case VCU_SET_LOG_OBJECT_V419:
-		ret = vcu_log_set_v419(vcu_dev, arg);
-		break;
-	case VCU_SET_MMAP_TYPE:
-		ret = mtk_vcu_set_mmap_type(vcu_queue, arg);
 		break;
 	case VCU_MVA_ALLOCATION:
 	case VCU_PA_ALLOCATION:
@@ -2161,10 +1975,6 @@ static long mtk_vcu_unlocked_compat_ioctl(struct file *file, unsigned int cmd,
 	case COMPAT_VCU_SET_OBJECT:
 	case VCU_GET_OBJECT:
 	case VCU_GET_LOG_OBJECT:
-	case VCU_SET_LOG_OBJECT:
-	case VCU_GET_LOG_OBJECT_V419:
-	case VCU_SET_LOG_OBJECT_V419:
-	case COMPAT_VCU_SET_MMAP_TYPE:
 	case VCU_GCE_SET_CMD_FLUSH:
 	case VCU_GCE_WAIT_CALLBACK:
 		share_data32 = compat_ptr((uint32_t)arg);
@@ -2251,23 +2061,11 @@ static long mtk_vcu_unlocked_compat_ioctl(struct file *file, unsigned int cmd,
 
 int mtk_vcu_write(const char *val, const struct kernel_param *kp)
 {
-	int wait_cnt = 0;
-
 	if (vcu_ptr != NULL &&
-	    vcu_ptr->vdec_log_info != NULL &&
-	    val != NULL) {
-		while (atomic_read(&vcu_ptr->vdec_log_got) != 0) {
-			wait_cnt++;
-			if (wait_cnt > 10) {
-				pr_info("[VCU] %s(%d) timeout return\n",
-					__func__, __LINE__);
-				return -EFAULT;
-			}
-			usleep_range(10000, 20000);
-		}
-		vcu_ptr->vdec_log_info->type = 0;
+		vcu_ptr->vdec_log_info != NULL &&
+		val != NULL) {
 		memcpy(vcu_ptr->vdec_log_info->log_info,
-		       val, strnlen(val, LOG_INFO_SIZE - 1) + 1);
+			val, strnlen(val, LOG_INFO_SIZE - 1) + 1);
 	} else {
 		pr_info("[VCU] %s(%d) return\n", __func__, __LINE__);
 		return -EFAULT;
@@ -2275,18 +2073,19 @@ int mtk_vcu_write(const char *val, const struct kernel_param *kp)
 
 	vcu_ptr->vdec_log_info->log_info[LOG_INFO_SIZE - 1] = '\0';
 
-	/* check if need to enable VCU debug log */
+	// check if need to enable VCU debug log
 	if (strstr(vcu_ptr->vdec_log_info->log_info, "vcu_log 1")) {
 		vcu_ptr->enable_vcu_dbg_log = 1;
 		pr_info("[VCU] enable vcu_log\n");
+		return 0;
 	} else if (strstr(vcu_ptr->vdec_log_info->log_info, "vcu_log 0")) {
 		vcu_ptr->enable_vcu_dbg_log = 0;
 		pr_info("[VCU] disable vcu_log\n");
+		return 0;
 	}
 
-	pr_info("[log wakeup VPUD] log_info %p type %d vcu_ptr %p val %p: %s %lu\n",
+	pr_info("[log wakeup VPUD] log_info %p vcu_ptr %p val %p: %s %lu\n",
 		(char *)vcu_ptr->vdec_log_info->log_info,
-		vcu_ptr->vdec_log_info->type,
 		vcu_ptr, val, val,
 		(unsigned long)strnlen(val, LOG_INFO_SIZE - 1) + 1);
 
@@ -2298,70 +2097,9 @@ int mtk_vcu_write(const char *val, const struct kernel_param *kp)
 
 int vcu_set_log(const char *val)
 {
-	int ret;
-
-	if (!vcu_ptr) {
-		pr_info("[VCU] %s(%d) return\n", __func__, __LINE__);
-		return -EFAULT;
-	}
-	mutex_lock(&vcu_ptr->log_lock);
-	ret = mtk_vcu_write(val, NULL);
-	mutex_unlock(&vcu_ptr->log_lock);
-	return ret;
+	return mtk_vcu_write(val, NULL);
 }
 EXPORT_SYMBOL_GPL(vcu_set_log);
-
-int vcu_get_log(char *val, unsigned int val_len)
-{
-	int ret;
-	size_t len;
-	int wait_cnt = 0;
-
-	if (vcu_ptr == NULL ||
-	    vcu_ptr->vdec_log_info == NULL ||
-	    val == NULL || val_len == 0 || val_len > LOG_INFO_SIZE) {
-		pr_info("[VCU] %s(%d) return\n", __func__, __LINE__);
-		return -EFAULT;
-	}
-	mutex_lock(&vcu_ptr->log_lock);
-
-	while (atomic_read(&vcu_ptr->vdec_log_got) != 0) {
-		wait_cnt++;
-		if (wait_cnt > 10) {
-			pr_info("[VCU] %s(%d) timeout return\n",
-				__func__, __LINE__);
-			mutex_unlock(&vcu_ptr->log_lock);
-			return -EFAULT;
-		}
-		usleep_range(10000, 20000);
-	}
-	vcu_ptr->vdec_log_info->type = 1;
-
-	atomic_set(&vcu_ptr->vdec_log_got, 1);
-	wake_up(&vcu_ptr->vdec_log_get_wq);
-
-	ret = wait_event_freezable(vcu_ptr->vdec_log_set_wq,
-				   atomic_read(&vcu_ptr->vdec_log_set));
-	if (ret != 0) {
-		pr_info("[VCU][%d] wait event return %d @%s\n",
-			vcu_ptr->vcuid, ret, __func__);
-		mutex_unlock(&vcu_ptr->log_lock);
-		return ret;
-	}
-
-	atomic_set(&vcu_ptr->vdec_log_set, 0);
-	memset(val, 0x00, val_len);
-	strncpy(val, vcu_ptr->vdec_log_info->log_info, val_len - 1);
-
-	len = strnlen(val, val_len - 1);
-	if (len < val_len - 1)
-		snprintf(val + len, val_len - 1 - len,
-			 " %s %d", "-vcu_log", vcu_ptr->enable_vcu_dbg_log);
-
-	mutex_unlock(&vcu_ptr->log_lock);
-	return 0;
-}
-EXPORT_SYMBOL_GPL(vcu_get_log);
 
 static struct kernel_param_ops log_param_ops = {
 	.set = mtk_vcu_write,
@@ -2608,18 +2346,18 @@ static int mtk_vcu_probe(struct platform_device *pdev)
 		goto vcu_mutex_destroy;
 	}
 
-	for (i = 0; i < (int)VCU_CODEC_MAX; i++) {
-		init_waitqueue_head(&vcu->ack_wq[i]);
-		init_waitqueue_head(&vcu->get_wq[i]);
-		init_waitqueue_head(&vcu->gce_wq[i]);
-		atomic_set(&vcu->ipi_got[i], 0);
-		atomic_set(&vcu->ipi_done[i], 1);
-	}
+	init_waitqueue_head(&vcu->ack_wq[VCU_VDEC]);
+	init_waitqueue_head(&vcu->ack_wq[VCU_VENC]);
+	init_waitqueue_head(&vcu->get_wq[VCU_VDEC]);
+	init_waitqueue_head(&vcu->get_wq[VCU_VENC]);
+	init_waitqueue_head(&vcu->gce_wq[VCU_VDEC]);
+	init_waitqueue_head(&vcu->gce_wq[VCU_VENC]);
 	init_waitqueue_head(&vcu->vdec_log_get_wq);
+	atomic_set(&vcu->ipi_got[VCU_VDEC], 0);
+	atomic_set(&vcu->ipi_got[VCU_VENC], 0);
+	atomic_set(&vcu->ipi_done[VCU_VDEC], 1);
+	atomic_set(&vcu->ipi_done[VCU_VENC], 1);
 	atomic_set(&vcu->vdec_log_got, 0);
-	init_waitqueue_head(&vcu->vdec_log_set_wq);
-	atomic_set(&vcu->vdec_log_set, 0);
-	mutex_init(&vcu->log_lock);
 	for (i = 0; i < (int)VCODEC_INST_MAX; i++) {
 		atomic_set(&vcu->gce_info[i].flush_done, 0);
 		atomic_set(&vcu->gce_info[i].flush_pending, 0);

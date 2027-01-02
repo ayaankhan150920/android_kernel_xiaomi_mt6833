@@ -16,13 +16,11 @@
 #define _VDEC_VCU_IF_H_
 
 #include <linux/dma-buf.h>
-#include <linux/list.h>
 #include "mtk_vcu.h"
-#include "vdec_ipi_msg.h"
 
 /**
  * struct vdec_vcu_inst - VCU instance for video codec
- * @id          : ipi id for each decoder
+ * @ipi_id      : ipi id for each decoder
  * @vsi         : driver structure allocated by VCU side and shared to AP side
  *                for control and info share
  * @failure     : VCU execution result status, 0: success, others: fail
@@ -33,15 +31,12 @@
  * @wq          : wait queue to wait VCU message ack
  * @handler     : ipi handler for each decoder
  * @abort       : abort when vpud crashed stop this instance ipi_msg
- * @list        : link into mtk_vcodec_dev.vcu_list for safe msg_ctx_id lookup
- * @query_out   : caller buffer for in-flight QUERY_CAP ack
- * @query_id    : capability ID for in-flight QUERY_CAP ack
  */
 struct vdec_vcu_inst {
 	enum ipi_id id;
 	void *vsi;
 	int32_t failure;
-	u64 inst_addr;
+	uint32_t inst_addr;
 	unsigned int signaled;
 	struct mtk_vcodec_ctx *ctx;
 	struct platform_device *dev;
@@ -50,21 +45,64 @@ struct vdec_vcu_inst {
 	bool abort;
 	int daemon_pid;
 	struct mutex *ctx_ipi_binding;
-	struct list_head list;
-	void *query_out;
-	unsigned int query_id;
 };
 
+/**
+ * vcu_dec_init - init decoder instance and allocate required resource in VCU.
+ *
+ * @vcu: instance for vdec_vcu_inst
+ */
 int vcu_dec_init(struct vdec_vcu_inst *vcu);
+
+/**
+ * vcu_dec_start - start decoding, basically the function will be invoked once
+ *                 every frame.
+ *
+ * @vcu : instance for vdec_vcu_inst
+ * @data: meta data to pass bitstream info to VCU decoder
+ * @len : meta data length
+ */
 int vcu_dec_start(struct vdec_vcu_inst *vcu,
 	uint32_t *data, unsigned int len,
 	struct mtk_vcodec_mem *bs, struct vdec_fb *fb);
+
+/**
+ * vcu_dec_end - end decoding, basically the function will be invoked once
+ *               when HW decoding done interrupt received successfully. The
+ *               decoder in VCU will continute to do referene frame management
+ *               and check if there is a new decoded frame available to display.
+ *
+ * @vcu : instance for vdec_vcu_inst
+ */
+int vcu_dec_end(struct vdec_vcu_inst *vcu);
+
+/**
+ * vcu_dec_deinit - deinit decoder instance and resource freed in VCU.
+ *
+ * @vcu: instance for vdec_vcu_inst
+ */
 int vcu_dec_deinit(struct vdec_vcu_inst *vcu);
-int vcu_dec_reset(struct vdec_vcu_inst *vcu, enum vdec_reset_type drain_type);
+
+/**
+ * vcu_dec_reset - reset decoder, use for flush decoder when end of stream or
+ *                 seek. Remainig non displayed frame will be pushed to display.
+ *
+ * @vcu: instance for vdec_vcu_inst
+ */
+int vcu_dec_reset(struct vdec_vcu_inst *vcu);
+
+/**
+ * vcu_dec_ipi_handler - Handler for VCU ipi message.
+ *
+ * @data: ipi message
+ * @len : length of ipi message
+ * @priv: callback private data which is passed by decoder when register.
+ */
 int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv);
 int vcu_dec_query_cap(struct vdec_vcu_inst *vcu, unsigned int id, void *out);
 int vcu_dec_set_param(struct vdec_vcu_inst *vcu, unsigned int id,
-	void *param, unsigned int size);
-int vcu_dec_set_frame_buffer(struct vdec_vcu_inst *vcu, void *fb);
+					  void *param, unsigned int size);
+int get_mapped_fd(struct dma_buf *dmabuf);
+void close_mapped_fd(unsigned int target_fd);
 
 #endif

@@ -122,20 +122,37 @@ typedef int (*ipi_handler_t)(void *data,
 enum ipi_id {
 	IPI_VCU_INIT = 0,
 	IPI_VDEC_COMMON,
-	IPI_VDEC_RESOURCE,
+	IPI_VDEC_H264,
+	IPI_VDEC_H265,
+	IPI_VDEC_HEIF,
+	IPI_VDEC_VP8,
+	IPI_VDEC_VP9,
+	IPI_VDEC_MPEG4,
+	IPI_VDEC_H263,
+	IPI_VDEC_MPEG12,
+	IPI_VDEC_WMV,
+	IPI_VDEC_RV30,
+	IPI_VDEC_RV40,
+	IPI_VDEC_AV1,
 	IPI_VENC_COMMON,
+	IPI_VENC_H264,
+	IPI_VENC_H265,
+	IPI_VENC_HEIF,
+	IPI_VENC_VP8,
+	IPI_VENC_MPEG4,
+	IPI_VENC_HYBRID_H264,
+	IPI_VENC_H263,
 	IPI_MDP,
 	IPI_MDP_1,
 	IPI_MDP_2,
 	IPI_MDP_3,
 	IPI_CAMERA,
-	IPI_MAX = 20,
+	IPI_MAX = 50,
 };
 
 enum vcu_codec_type {
 	VCU_VDEC = 0,
 	VCU_VENC,
-	VCU_RESOURCE,
 	VCU_CODEC_MAX
 };
 
@@ -282,6 +299,5 @@ extern void venc_encode_pmqos_gce_end(void *ctx_end,
 extern void vdec_check_release_lock(void *ctx_check);
 extern void mtk_vcodec_gce_timeout_dump(void *ctx);
 int vcu_set_log(const char *val);
-int vcu_get_log(char *val, unsigned int val_len);
 
 #endif /* _MTK_VCU_H */

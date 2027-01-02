@@ -46,8 +46,6 @@ struct vdec_fb {
 	unsigned int    num_planes;
 	long long timestamp;
 	unsigned int    index;
-	__u16           field;
-	__u16           frame_type;
 	int             general_buf_fd;
 	struct  dma_buf *dma_general_buf;
 	dma_addr_t dma_general_addr;
