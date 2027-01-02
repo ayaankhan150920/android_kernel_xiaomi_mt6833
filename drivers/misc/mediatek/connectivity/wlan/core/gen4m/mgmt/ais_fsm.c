@@ -1437,11 +1437,39 @@ static void aisFsmUserRoamFailed(IN struct ADAPTER *prAdapter,
 	struct MSG_AIS_ABORT *prAisAbortMsg;
 	struct BSS_DESC *prBssDesc;
 	struct AIS_BLACKLIST_ITEM *prBlack = NULL;
+	struct PARAM_SSID rSsid;
 	uint8_t *pucTarget;
 
 	prAisFsmInfo = aisGetAisFsmInfo(prAdapter, ucBssIndex);
 	prAisBssInfo = aisGetAisBssInfo(prAdapter, ucBssIndex);
 	prConnSettings = aisGetConnSettings(prAdapter, ucBssIndex);
+
+	/* Nobody waits for this roam any more */
+	prAisFsmInfo->ucConnTrialCount = 0;
+	prAisBssInfo->ucReasonOfDisconnect = DISCONNECT_REASON_CODE_RESERVED;
+	aisFsmRemoveRoamingRequest(prAdapter, ucBssIndex);
+
+	/* We are still on the current AP, do not keep a pointer to the
+	 * records of the AP that we could not join.
+	 */
+	COPY_SSID(rSsid.aucSsid, rSsid.u4SsidLen,
+		  prAisBssInfo->aucSSID, prAisBssInfo->ucSSIDLen);
+	prAisFsmInfo->prTargetBssDesc = scanSearchBssDescByBssidAndSsid(
+		prAdapter, prAisBssInfo->aucBSSID, TRUE, &rSsid);
+	prAisFsmInfo->prTargetStaRec = prAisBssInfo->prStaRecOfAP;
+	if (prAisBssInfo->prStaRecOfAP)
+		prAisBssInfo->prStaRecOfAP->fgIsTxAllowed = TRUE;
+
+	/* User space has disconnected or has requested another network in the
+	 * meantime. That request is already in the mailbox, do not reconnect
+	 * behind it.
+	 */
+	if (kalGetMediaStateIndicated(prAdapter->prGlueInfo, ucBssIndex) !=
+	    MEDIA_STATE_CONNECTED) {
+		DBGLOG(AIS, ERROR, "[%d] roam failed (%s), already left\n",
+			ucBssIndex, pucStage);
+		return;
+	}
 
 	if (prConnSettings->eConnectionPolicy == CONNECT_BY_BSSID)
 		pucTarget = prConnSettings->aucBSSID;
@@ -1465,10 +1493,6 @@ static void aisFsmUserRoamFailed(IN struct ADAPTER *prAdapter,
 		prBlack ? prBlack->fgDeauthLastTime : 0,
 		prBlack ? prBlack->fgIsInFWKBlacklist : 0,
 		MAC2STR(prAisBssInfo->aucBSSID));
-
-	prAisFsmInfo->ucConnTrialCount = 0;
-	prAisBssInfo->ucReasonOfDisconnect = DISCONNECT_REASON_CODE_RESERVED;
-	aisFsmRemoveRoamingRequest(prAdapter, ucBssIndex);
 
 	prAisAbortMsg = (struct MSG_AIS_ABORT *) cnmMemAlloc(prAdapter,
 			RAM_TYPE_MSG, sizeof(struct MSG_AIS_ABORT));
@@ -2942,6 +2966,10 @@ void aisFsmRunEventAbort(IN struct ADAPTER *prAdapter,
 	/* to support user space triggered reassociation */
 	} else if (ucReasonOfDisconnect ==
 			DISCONNECT_REASON_CODE_REASSOCIATION) {
+		/* user space wants to leave, do not come back behind it */
+		if (prAisFsmInfo->eCurrentState == AIS_STATE_DISCONNECTING)
+			return;
+
 		DBGLOG(AIS, STATE,
 			"Reassociation start.\n");
 		prAisBssInfo->ucReasonOfDisconnect = ucReasonOfDisconnect;
@@ -3251,6 +3279,15 @@ uint8_t aisHandleJoinFailure(IN struct ADAPTER *prAdapter,
 
 	if (prBssDesc == NULL) {
 		DBGLOG(AIS, ERROR, "Can't get bss descriptor\n");
+		if (prAisBssInfo->eConnectionState == MEDIA_STATE_CONNECTED &&
+		    prAisBssInfo->ucReasonOfDisconnect ==
+		    DISCONNECT_REASON_CODE_ROAMING) {
+			if (prStaRec != prAisBssInfo->prStaRecOfAP)
+				cnmStaRecFree(prAdapter, prStaRec);
+			aisFsmUserRoamFailed(prAdapter, "target lost",
+				ucBssIndex);
+			return AIS_STATE_NORMAL_TR;
+		}
 		return AIS_STATE_JOIN_FAILURE;
 	}
 
@@ -4969,9 +5006,6 @@ void aisFsmRunEventJoinTimeout(IN struct ADAPTER *prAdapter,
 		    prAisBssInfo->ucReasonOfDisconnect ==
 		    DISCONNECT_REASON_CODE_ROAMING) {
 			/* 3.0 user space is waiting for this roam */
-			if (prAisBssInfo->prStaRecOfAP)
-				prAisBssInfo->prStaRecOfAP->fgIsTxAllowed =
-					TRUE;
 			aisFsmUserRoamFailed(prAdapter, "join timeout",
 				ucBssIndex);
 			eNextState = AIS_STATE_NORMAL_TR;
